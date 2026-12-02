@@ -1,0 +1,18 @@
+{
+  "name": "income-engine-master",
+  "private": true,
+  "workspaces": [
+    "frontend"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=tanstack_start_ts",
+    "build": "npm run build --workspace=tanstack_start_ts",
+    "lint": "npm run lint --workspace=tanstack_start_ts",
+    "preview": "npm run preview --workspace=tanstack_start_ts"
+  },
+  "dependencies": {
+    "@google/genai": "^3.6.1",
+    "jspdf": "^4.2.1",
+    "jspdf-autotable": "^5.0.9"
+  }
+}
