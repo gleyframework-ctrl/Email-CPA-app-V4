@@ -1,9 +1,0 @@
-{
-  "niche": "crypto",
-  "payout": 50.0,
-  "cpcmos": {
-    "low": 0.3,
-    "high": 0.75
-  },
-  "ltv": 360.0
-}

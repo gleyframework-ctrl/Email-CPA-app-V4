@@ -1,9 +1,0 @@
-{
-  "niche": "loans",
-  "payout": 20.0,
-  "cpcmos": {
-    "low": 0.12,
-    "high": 0.3
-  },
-  "ltv": 144.0
-}

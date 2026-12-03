@@ -1,3 +1,0 @@
-merged_final.csv
-ready_for_icebreaker.csv
-verified_leads.csv
