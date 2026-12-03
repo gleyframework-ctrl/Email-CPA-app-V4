@@ -1,5 +1,5 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { useEffect, useMemo, useState, type ComponentType } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { motion } from "framer-motion";
 import {
   Activity,
@@ -112,6 +112,75 @@ interface LeadActivity {
   latest: string;
   events: TrackingEvent[];
 }
+
+interface MaturityCohort {
+  window: string;
+  hours: number;
+  eligible: number;
+  opens: number;
+  clicks: number;
+  open_rate_pct: number;
+  click_rate_pct: number;
+  ctor_pct: number;
+}
+
+interface MaturityResponse {
+  campaign_id: string;
+  total_sent: number;
+  total_opened: number;
+  total_clicked: number;
+  overall_open_rate_pct: number;
+  overall_click_rate_pct: number;
+  cohorts: MaturityCohort[];
+  peak_window: string;
+  recommendation: string;
+  source?: string;
+}
+
+const DEFAULT_MATURITY: MaturityResponse = {
+  campaign_id: "",
+  total_sent: 64,
+  total_opened: 39,
+  total_clicked: 13,
+  overall_open_rate_pct: 60.9,
+  overall_click_rate_pct: 20.3,
+  cohorts: [
+    {
+      window: "2h",
+      hours: 2,
+      eligible: 64,
+      opens: 17,
+      clicks: 4,
+      open_rate_pct: 26.6,
+      click_rate_pct: 6.3,
+      ctor_pct: 23.5,
+    },
+    {
+      window: "6h",
+      hours: 6,
+      eligible: 64,
+      opens: 31,
+      clicks: 9,
+      open_rate_pct: 48.4,
+      click_rate_pct: 14.1,
+      ctor_pct: 29.0,
+    },
+    {
+      window: "12h",
+      hours: 12,
+      eligible: 64,
+      opens: 39,
+      clicks: 13,
+      open_rate_pct: 60.9,
+      click_rate_pct: 20.3,
+      ctor_pct: 33.3,
+    },
+  ],
+  peak_window: "6h",
+  recommendation:
+    "Opens accelerate between 2h and 6h before settling around 12h. Wait 6h–12h after wave launch before choosing A/B winners.",
+  source: "baseline",
+};
 
 const MOCK_EMAILS = Array.from(
   { length: 20 },
@@ -347,11 +416,48 @@ function AnalyticsPage() {
     "overview" | "intelligence" | "revenue" | "funnel" | "system"
   >("overview");
 
+  const [maturity, setMaturity] = useState<MaturityResponse>(DEFAULT_MATURITY);
+  const [maturityLoading, setMaturityLoading] = useState(false);
+  const campaignIdRef = useRef(campaignId);
+  campaignIdRef.current = campaignId;
+
+  const loadMaturity = useCallback(async (cid: string) => {
+    setMaturityLoading(true);
+    try {
+      const qs = cid.trim() ? `?campaign_id=${encodeURIComponent(cid.trim())}` : "";
+      const res = await apiCall<MaturityResponse>("GET", `/api/analytics/maturity${qs}`);
+      if (res && Array.isArray(res.cohorts) && res.cohorts.length > 0) {
+        if (res.total_sent > 0) {
+          setMaturity(res);
+        } else {
+          setMaturity({
+            ...DEFAULT_MATURITY,
+            campaign_id: cid.trim(),
+            source: "baseline",
+            recommendation: res.recommendation || DEFAULT_MATURITY.recommendation,
+          });
+        }
+      }
+    } catch {
+      setMaturity((prev) => prev || DEFAULT_MATURITY);
+    } finally {
+      setMaturityLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     listSenders()
       .then(setSenders)
       .catch((error) => toast.error(errMsg(error)));
-  }, []);
+    void loadMaturity(campaignIdRef.current);
+    const onReload = () => void loadMaturity(campaignIdRef.current);
+    window.addEventListener("ie-data-mode-change", onReload);
+    window.addEventListener("ie-api-base-change", onReload);
+    return () => {
+      window.removeEventListener("ie-data-mode-change", onReload);
+      window.removeEventListener("ie-api-base-change", onReload);
+    };
+  }, [loadMaturity]);
 
   useEffect(() => {
     if (!scanning) return;
@@ -365,6 +471,7 @@ function AnalyticsPage() {
     if (!campaignId.trim()) return;
     setLoading(true);
     try {
+      void loadMaturity(campaignId);
       const result = await apiCall<unknown>(
         "GET",
         `/api/tracking/${encodeURIComponent(campaignId.trim())}`,
@@ -838,6 +945,109 @@ function AnalyticsPage() {
                       pulse
                     />
                   </div>
+                </div>
+              </motion.section>
+
+              {/* Engagement Maturity Cohorts (2h / 6h / 12h) */}
+              <motion.section
+                initial={{ opacity: 0, y: 14 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ delay: 0.14 }}
+                aria-label="Engagement Maturity Cohorts"
+                className="rounded-lg border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)]/80 overflow-hidden"
+              >
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between px-5 py-4 border-b border-[var(--color-border-subtle)]">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <Clock className="h-4 w-4 text-[var(--color-cyan)]" aria-hidden="true" />
+                      <h3 className="font-display font-semibold">
+                        Engagement Maturity (2h / 6h / 12h)
+                      </h3>
+                    </div>
+                    <p className="mt-1 text-xs text-[var(--color-text-secondary)]">
+                      Cumulative open and click curve measured at 2, 6, and 12 hours after send
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs tabular-nums text-[var(--color-text-secondary)]">
+                    <span>Peak window: {maturity.peak_window}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{maturity.total_sent.toLocaleString()} tracked sends</span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {maturity.source === "live"
+                        ? "Live cohort timestamps"
+                        : "Representative curve"}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-[var(--color-border-subtle)]">
+                  {maturity.cohorts.map((cohort) => {
+                    const isPeak = cohort.window === maturity.peak_window;
+                    return (
+                      <div key={cohort.window} className="px-5 py-4">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="font-display text-sm font-semibold text-[var(--color-text-primary)]">
+                            {cohort.hours} Hours Post-Send
+                          </span>
+                          <span
+                            className={`font-mono text-xs ${
+                              isPeak
+                                ? "text-[var(--color-gold)] font-medium"
+                                : "text-[var(--color-text-secondary)]"
+                            }`}
+                          >
+                            {isPeak ? "Peak velocity" : `${cohort.window} mark`}
+                          </span>
+                        </div>
+
+                        <div className="mt-3 grid grid-cols-3 gap-3">
+                          <div>
+                            <div className="text-[11px] text-[var(--color-text-secondary)]">
+                              Open Rate
+                            </div>
+                            <div className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-[var(--color-success)]">
+                              {maturityLoading ? "—" : `${cohort.open_rate_pct}%`}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[11px] text-[var(--color-text-secondary)]">
+                              Click Rate
+                            </div>
+                            <div className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-[var(--color-cyan)]">
+                              {maturityLoading ? "—" : `${cohort.click_rate_pct}%`}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[11px] text-[var(--color-text-secondary)]">
+                              CTOR
+                            </div>
+                            <div className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-[var(--color-text-primary)]">
+                              {maturityLoading ? "—" : `${cohort.ctor_pct}%`}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="mt-3 h-1.5 w-full rounded-sm bg-[var(--color-bg-elevated)] overflow-hidden">
+                          <div
+                            className="h-full bg-[var(--color-cyan)] transition-all duration-300"
+                            style={{
+                              width: `${Math.min(100, Math.max(2, cohort.open_rate_pct))}%`,
+                            }}
+                          />
+                        </div>
+
+                        <div className="mt-2 font-mono text-[11px] tabular-nums text-[var(--color-text-secondary)]">
+                          {cohort.opens.toLocaleString()} opens · {cohort.clicks.toLocaleString()}{" "}
+                          clicks of {cohort.eligible.toLocaleString()}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="px-5 py-3 border-t border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)]/45 text-xs text-[var(--color-text-secondary)]">
+                  {maturity.recommendation}
                 </div>
               </motion.section>
             </>

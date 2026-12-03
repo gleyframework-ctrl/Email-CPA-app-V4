@@ -15,6 +15,7 @@ import {
   Settings,
   ShieldCheck,
   Split,
+  TableProperties,
   Target,
   Upload,
   Users,
@@ -74,6 +75,7 @@ const STEPS: Step[] = [
 ];
 
 const EXTRA_ROUTES = [
+  "/leads",
   "/senders",
   "/warmup",
   "/rotation",
@@ -126,6 +128,21 @@ export function AppSidebar({ mobileOpen = false, onCloseMobile }: AppSidebarProp
         >
           <Brain className="h-4 w-4 shrink-0 text-[var(--color-cyan)]" aria-hidden="true" />
           <span className="flex-1 whitespace-nowrap">AI Tips &amp; Goals</span>
+        </Link>
+        <Link
+          to="/leads"
+          onClick={onCloseMobile}
+          className={`flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
+            pathname === "/leads"
+              ? "bg-[var(--color-bg-elevated)] text-[var(--color-gold)]"
+              : "text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-elevated)] hover:text-[var(--color-text-primary)]"
+          }`}
+        >
+          <TableProperties
+            className="h-4 w-4 shrink-0 text-[var(--color-gold)]"
+            aria-hidden="true"
+          />
+          <span className="flex-1 whitespace-nowrap">Lead Management</span>
         </Link>
       </div>
 

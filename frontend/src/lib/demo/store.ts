@@ -45,7 +45,19 @@ export interface DemoState {
   jobs: Record<string, Job>;
   campaigns: Record<string, Campaign>;
   senders: SenderRecord[];
+  rotationPools?: Array<Record<string, unknown>>;
   settings: Record<string, unknown> | null;
+  leadOverrides?: Record<
+    string,
+    {
+      sequence_status?: string;
+      sequence_paused?: boolean;
+      niche?: string;
+      buyer_stage?: string;
+      sequence_step?: number;
+      max_sequence_steps?: number;
+    }
+  >;
 }
 
 const KEY = "ie_demo_state";
@@ -56,7 +68,9 @@ const emptyState = (): DemoState => ({
   jobs: {},
   campaigns: {},
   senders: [],
+  rotationPools: [],
   settings: null,
+  leadOverrides: {},
 });
 
 function load(): DemoState {

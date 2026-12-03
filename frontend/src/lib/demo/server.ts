@@ -475,6 +475,149 @@ export async function demoFetch(path: string, init?: RequestInit): Promise<Respo
     return json({ events: trackingEvents(campaign) });
   }
 
+  if (method === "GET" && p === "/api/analytics/maturity") {
+    const campaignId = (params.get("campaign_id") ?? "").trim();
+    const state = getState();
+    const campaignsList = Object.values(state.campaigns);
+    const campaign = campaignId ? state.campaigns[campaignId] : campaignsList[0];
+
+    if (campaign) {
+      const evs = trackingEvents(campaign);
+      const uniqueEmails = [...new Set(evs.map((e) => e.email))];
+      const totalSent = Math.max(uniqueEmails.length, campaign.limit || 24);
+      const totalOpened = new Set(evs.filter((e) => e.type === "open").map((e) => e.email)).size;
+      const totalClicked = new Set(evs.filter((e) => e.type === "click").map((e) => e.email)).size;
+      const c2o = Math.round(totalOpened * 0.48);
+      const c6o = Math.round(totalOpened * 0.81);
+      const c12o = totalOpened;
+      const c2c = Math.round(totalClicked * 0.38);
+      const c6c = Math.round(totalClicked * 0.78);
+      const c12c = totalClicked;
+      const mkCohort = (hours: number, opens: number, clicks: number) => ({
+        window: `${hours}h`,
+        hours,
+        eligible: totalSent,
+        opens,
+        clicks,
+        open_rate_pct: totalSent > 0 ? Number(((opens / totalSent) * 100).toFixed(1)) : 0,
+        click_rate_pct: totalSent > 0 ? Number(((clicks / totalSent) * 100).toFixed(1)) : 0,
+        ctor_pct: opens > 0 ? Number(((clicks / opens) * 100).toFixed(1)) : 0,
+      });
+      const cohorts = [mkCohort(2, c2o, c2c), mkCohort(6, c6o, c6c), mkCohort(12, c12o, c12c)];
+      return json({
+        campaign_id: campaign.id,
+        total_sent: totalSent,
+        total_opened: totalOpened,
+        total_clicked: totalClicked,
+        overall_open_rate_pct: cohorts[2].open_rate_pct,
+        overall_click_rate_pct: cohorts[2].click_rate_pct,
+        cohorts,
+        peak_window: "6h",
+        recommendation: `Peak engagement velocity settles by the 6h mark (${cohorts[0].open_rate_pct}% at 2h -> ${cohorts[1].open_rate_pct}% at 6h -> ${cohorts[2].open_rate_pct}% at 12h). Wait 6h–12h before declaring A/B winners.`,
+        source: "demo",
+      });
+    }
+
+    const totalSent = 64;
+    const cohorts = [
+      {
+        window: "2h",
+        hours: 2,
+        eligible: totalSent,
+        opens: 17,
+        clicks: 4,
+        open_rate_pct: 26.6,
+        click_rate_pct: 6.3,
+        ctor_pct: 23.5,
+      },
+      {
+        window: "6h",
+        hours: 6,
+        eligible: totalSent,
+        opens: 31,
+        clicks: 9,
+        open_rate_pct: 48.4,
+        click_rate_pct: 14.1,
+        ctor_pct: 29.0,
+      },
+      {
+        window: "12h",
+        hours: 12,
+        eligible: totalSent,
+        opens: 39,
+        clicks: 13,
+        open_rate_pct: 60.9,
+        click_rate_pct: 20.3,
+        ctor_pct: 33.3,
+      },
+    ];
+    return json({
+      campaign_id: campaignId,
+      total_sent: totalSent,
+      total_opened: 39,
+      total_clicked: 13,
+      overall_open_rate_pct: 60.9,
+      overall_click_rate_pct: 20.3,
+      cohorts,
+      peak_window: "6h",
+      recommendation:
+        "Representative maturity curve: opens accelerate between 2h and 6h before plateauing around 12h.",
+      source: "demo",
+    });
+  }
+
+  /* ---------------------------- rotation pools --------------------------- */
+  if (method === "GET" && p === "/api/rotation-pools") {
+    const state = getState();
+    return json(state.rotationPools ?? []);
+  }
+
+  if (method === "POST" && p === "/api/rotation-pools") {
+    const state = getState();
+    const id = newId("pool");
+    const created = {
+      id,
+      name: String(body.name ?? "Untitled Pool"),
+      strategy: String(body.strategy ?? "round_robin"),
+      sender_ids: Array.isArray(body.sender_ids) ? body.sender_ids.map(String) : [],
+      active: body.active !== false,
+      last_sender_index: Number(body.last_sender_index ?? -1),
+      total_sent: Number(body.total_sent ?? 0),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    state.rotationPools = [created, ...(state.rotationPools ?? [])];
+    save();
+    return json(created);
+  }
+
+  const poolMatch = /^\/api\/rotation-pools\/([^/]+)$/.exec(p);
+  if (poolMatch && (method === "PUT" || method === "PATCH")) {
+    const id = decodeURIComponent(poolMatch[1]);
+    const state = getState();
+    const list = state.rotationPools ?? [];
+    const idx = list.findIndex((item) => item.id === id);
+    if (idx === -1) return notFound("Rotation pool not found");
+    const updated = {
+      ...list[idx],
+      ...body,
+      id,
+      updated_at: new Date().toISOString(),
+    };
+    list[idx] = updated;
+    state.rotationPools = list;
+    save();
+    return json(updated);
+  }
+
+  if (poolMatch && method === "DELETE") {
+    const id = decodeURIComponent(poolMatch[1]);
+    const state = getState();
+    state.rotationPools = (state.rotationPools ?? []).filter((item) => item.id !== id);
+    save();
+    return json({ ok: true, deleted: true, id });
+  }
+
   /* --------------------------------- scans ------------------------------- */
   if (method === "POST" && (p === "/api/bounces/scan" || p === "/api/replies/scan")) {
     const state = getState();
@@ -492,6 +635,171 @@ export async function demoFetch(path: string, init?: RequestInit): Promise<Respo
       replied: Math.floor(r() * 5) + 1,
       auto_paused: Math.floor(r() * 3) + 1,
       scanned: sender.daily_cap,
+    });
+  }
+
+  /* --------------------------------- leads ------------------------------- */
+  const collectDemoLeads = () => {
+    const state = getState();
+    const files = Object.values(state.files).sort((a, b) =>
+      b.created_at.localeCompare(a.created_at),
+    );
+    const byEmail = new Map<string, { lead: Lead; created: string }>();
+    for (const file of files) {
+      for (const row of file.rows) {
+        const addr = (row.email || "").trim().toLowerCase();
+        if (!addr || !addr.includes("@")) continue;
+        const existing = byEmail.get(addr);
+        if (!existing) {
+          byEmail.set(addr, { lead: row, created: file.created_at });
+        } else {
+          byEmail.set(addr, {
+            lead: {
+              ...existing.lead,
+              first_name: existing.lead.first_name || row.first_name,
+              last_name: existing.lead.last_name || row.last_name,
+              company: existing.lead.company || row.company,
+              niche: existing.lead.niche || row.niche,
+              source_url: existing.lead.source_url || row.source_url,
+            },
+            created: existing.created,
+          });
+        }
+      }
+    }
+
+    const overrides = state.leadOverrides ?? {};
+    const allRows = Array.from(byEmail.values());
+    const filterCheck = runRelevanceFilter(allRows.map((x) => x.lead));
+    const skippedSet = new Set(filterCheck.removed.map((r) => r.email.toLowerCase()));
+    const { avatars } = runCustomerAvatar(allRows.map((x) => x.lead));
+
+    const inferDemoNiche = (lead: Lead): string => {
+      if (lead.niche && lead.niche.trim()) return lead.niche.trim();
+      const hay = `${lead.email} ${lead.company} ${lead.source_url ?? ""}`.toLowerCase();
+      if (hay.includes("paint")) return "Residential Painting";
+      if (hay.includes("roof")) return "Roofing";
+      if (hay.includes("remodel") || hay.includes("bath") || hay.includes("cedar"))
+        return "Home Remodeling";
+      if (hay.includes("realty") || hay.includes("property") || hay.includes("vantagere"))
+        return "Real Estate & Property";
+      if (hay.includes("contractor") || hay.includes("builders")) return "General Contracting";
+      if (hay.includes("design")) return "Interior Design";
+      if (hay.includes("home")) return "Home Services";
+      return "";
+    };
+
+    return allRows.map(({ lead, created }, idx) => {
+      const addr = lead.email.toLowerCase();
+      const id = `lead_${hashString(addr).toString(36)}_${idx}`;
+      const ov = overrides[id] ?? overrides[addr];
+      const defaultSkipped = skippedSet.has(addr);
+      const seqStatus = ov?.sequence_status ?? (defaultSkipped ? "skipped" : "new");
+      const seqPaused = ov?.sequence_paused ?? defaultSkipped;
+      const isSkipped =
+        seqPaused ||
+        seqStatus === "skipped" ||
+        seqStatus === "paused" ||
+        seqStatus === "suppressed";
+      const avatar = avatars[addr];
+      return {
+        id,
+        email: addr,
+        first_name: lead.first_name || "",
+        last_name: lead.last_name || "",
+        company: lead.company || "",
+        niche: ov?.niche ?? inferDemoNiche(lead),
+        source_url: lead.source_url || "",
+        buyer_stage: ov?.buyer_stage ?? avatar?.stage ?? "Awareness",
+        sequence_step: ov?.sequence_step ?? 0,
+        max_sequence_steps: ov?.max_sequence_steps ?? 7,
+        sequence_paused: seqPaused,
+        sequence_status: seqStatus,
+        status: isSkipped ? "skipped" : "active",
+        created,
+        updated: created,
+      };
+    });
+  };
+
+  if (method === "GET" && p === "/api/leads") {
+    return json(collectDemoLeads());
+  }
+
+  if (method === "POST" && p === "/api/leads/classify") {
+    const state = getState();
+    const targetNiche = String(body.offer_niche ?? "")
+      .trim()
+      .toLowerCase();
+    const items = collectDemoLeads();
+    state.leadOverrides = state.leadOverrides ?? {};
+    let activeCount = 0;
+    let skippedCount = 0;
+
+    const targetTokens = targetNiche
+      .replace(/[/&-]/g, " ")
+      .split(/\s+/)
+      .filter((t) => t.length >= 3);
+
+    for (const item of items) {
+      const inferredNiche = item.niche || "Home Services";
+      const hay = `${inferredNiche} ${item.company} ${item.source_url} ${item.email}`.toLowerCase();
+      const matchesTarget =
+        !targetNiche || targetNiche === "general" || targetTokens.some((tok) => hay.includes(tok));
+      const nextSkipped = !matchesTarget || item.sequence_status === "suppressed";
+      state.leadOverrides[item.id] = {
+        ...(state.leadOverrides[item.id] ?? {}),
+        niche: inferredNiche,
+        buyer_stage: item.buyer_stage || "Awareness",
+        sequence_status: nextSkipped ? "skipped" : "new",
+        sequence_paused: nextSkipped,
+      };
+      if (nextSkipped) skippedCount += 1;
+      else activeCount += 1;
+    }
+    save();
+    return json({
+      ok: true,
+      offer_niche: String(body.offer_niche ?? "General"),
+      scanned: items.length,
+      active: activeCount,
+      skipped: skippedCount,
+      leads: collectDemoLeads(),
+    });
+  }
+
+  const leadPatch = /^\/api\/leads\/([^/]+)$/.exec(p);
+  if (method === "PATCH" && leadPatch) {
+    const id = decodeURIComponent(leadPatch[1]);
+    const state = getState();
+    state.leadOverrides = state.leadOverrides ?? {};
+    const prev = state.leadOverrides[id] ?? {};
+    const next = { ...prev };
+    if (body.status === "skipped") {
+      next.sequence_status = "skipped";
+      next.sequence_paused = true;
+    } else if (body.status === "active") {
+      next.sequence_status = "new";
+      next.sequence_paused = false;
+    }
+    if (typeof body.sequence_status === "string") {
+      next.sequence_status = body.sequence_status;
+    }
+    if (typeof body.sequence_paused === "boolean") {
+      next.sequence_paused = body.sequence_paused;
+    }
+    if (typeof body.niche === "string") {
+      next.niche = body.niche;
+    }
+    if (typeof body.buyer_stage === "string") {
+      next.buyer_stage = body.buyer_stage;
+    }
+    state.leadOverrides[id] = next;
+    save();
+    return json({
+      id,
+      ...next,
+      status: next.sequence_paused || next.sequence_status === "skipped" ? "skipped" : "active",
     });
   }
 

@@ -26,6 +26,8 @@ export interface Lead {
   homeowner_status: string;
   last_renovate_year: string;
   source: string;
+  niche?: string;
+  source_url?: string;
 }
 
 export type BuyerStage = "Decision" | "Comparison" | "Awareness";
@@ -143,6 +145,8 @@ const CANDIDATES: Record<keyof Lead, string[]> = {
     "yearoflastrenovation",
   ],
   source: ["source", "leadsource", "channel", "origin", "campaign", "acquisitionchannel"],
+  niche: ["niche", "industry", "category", "trade", "businessniche"],
+  source_url: ["sourceurl", "website", "scrapedfrom", "url", "domain", "websiteurl"],
 };
 
 function pickField(raw: Record<string, string>, key: keyof Lead): string {
@@ -200,6 +204,8 @@ export function normalizeLead(raw: Record<string, string>): Lead {
     homeowner_status: pickField(raw, "homeowner_status"),
     last_renovate_year: pickField(raw, "last_renovate_year"),
     source: pickField(raw, "source"),
+    niche: pickField(raw, "niche"),
+    source_url: pickField(raw, "source_url"),
   };
 }
 

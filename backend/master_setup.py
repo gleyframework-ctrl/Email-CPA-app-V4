@@ -222,6 +222,8 @@ COLLECTION_SPECS: list[tuple[str, list[tuple[str, str, bool, list[str] | None]]]
             ("ab_sample_size", "number", False, None),
             ("ab_min_sample", "number", False, None),
             ("smart_tags", "json", False, None),
+            ("rotation_pool_id", "text", False, None),
+            ("max_sequence_steps", "number", False, None),
         ],
     ),
     (
@@ -233,6 +235,10 @@ COLLECTION_SPECS: list[tuple[str, list[tuple[str, str, bool, list[str] | None]]]
             ("company", "text", False, None),
             ("niche", "text", False, None),
             ("source_url", "text", False, None),
+            ("buyer_stage", "text", False, None),
+            ("sequence_step", "number", False, None),
+            ("max_sequence_steps", "number", False, None),
+            ("next_followup_at", "text", False, None),
             ("intent_score", "number", False, None),
             ("tags", "json", False, None),
             ("last_emailed_at", "text", False, None),
@@ -251,6 +257,22 @@ COLLECTION_SPECS: list[tuple[str, list[tuple[str, str, bool, list[str] | None]]]
             ("lead_email", "text", False, None),
             ("destination_url", "text", False, None),
             ("variant", "text", False, None),
+            ("sent_at", "text", False, None),
+            ("opened_at", "text", False, None),
+            ("clicked_at", "text", False, None),
+            ("open_count", "number", False, None),
+            ("click_count", "number", False, None),
+        ],
+    ),
+    (
+        "rotation_pools",
+        [
+            ("name", "text", True, None),
+            ("strategy", "text", False, None),
+            ("sender_ids", "json", False, None),
+            ("active", "bool", False, None),
+            ("last_sender_index", "number", False, None),
+            ("total_sent", "number", False, None),
         ],
     ),
     (
@@ -267,6 +289,7 @@ MAIN_PY_CODE = r"""import asyncio
 import base64
 import csv
 import email as email_stdlib
+import html as html_stdlib
 import imaplib
 import io
 import json
@@ -288,7 +311,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, Response
 from groq import AsyncGroq
 from pydantic import BaseModel, Field
 
@@ -311,6 +334,11 @@ AUTOPILOT_INTERVAL_MINUTES = max(
 )
 COOLDOWN_DAYS = 14
 HARD_MAX_BOUNCE_RATE_PCT = 3.0
+DEFAULT_SEQUENCE_STEPS = 7
+FOLLOWUP_CADENCE_DAYS = [2, 3, 3, 4, 4, 5, 5, 6, 7]
+_TRANSPARENT_GIF_BYTES = base64.b64decode(
+    "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+)
 
 
 def utc_now() -> datetime:
@@ -551,7 +579,121 @@ class PocketBaseClient:
         )
         return resp.status_code < 400
 
-    async def ensure_leads_source_url_field(self) -> bool:
+    async def _get_collection_meta(self, name: str) -> Optional[dict[str, Any]]:
+        resp = await self._request("GET", f"/api/collections/{name}")
+        if resp.status_code == 200:
+            parsed = resp.json()
+            if isinstance(parsed, dict) and parsed.get("name") == name:
+                return parsed
+        list_resp = await self._request(
+            "GET", "/api/collections", params={"perPage": 200}
+        )
+        if list_resp.status_code == 200:
+            for item in list_resp.json().get("items", []) or []:
+                if isinstance(item, dict) and item.get("name") == name:
+                    return item
+        return None
+
+    async def _ensure_collection_fields(
+        self, collection_name: str, desired_fields: list[tuple[str, str, bool]]
+    ) -> bool:
+        col_data = await self._get_collection_meta(collection_name)
+        if col_data is None:
+            return False
+
+        fields_key = (
+            "fields"
+            if "fields" in col_data and isinstance(col_data["fields"], list)
+            else "schema"
+        )
+        current_fields = list(col_data.get(fields_key) or [])
+        existing_names = {
+            f.get("name") for f in current_fields if isinstance(f, dict)
+        }
+        missing = [spec for spec in desired_fields if spec[0] not in existing_names]
+        if not missing:
+            return True
+
+        additions: list[dict[str, Any]] = []
+        for fname, ftype, req in missing:
+            if fields_key == "fields":
+                additions.append({"name": fname, "type": ftype, "required": req})
+            else:
+                additions.append(
+                    {"name": fname, "type": ftype, "required": req, "options": {}}
+                )
+
+        col_id = str(col_data.get("id") or collection_name)
+        patch_resp = await self._request(
+            "PATCH",
+            f"/api/collections/{col_id}",
+            json_body={fields_key: current_fields + additions},
+        )
+        if patch_resp.status_code < 400:
+            logger.info(
+                "Ensured fields %s exist on PocketBase '%s' collection.",
+                [m[0] for m in missing],
+                collection_name,
+            )
+            return True
+        logger.warning(
+            "Could not patch PocketBase '%s' schema (%s): %s",
+            collection_name,
+            patch_resp.status_code,
+            patch_resp.text,
+        )
+        return False
+
+    async def _ensure_rotation_pools_collection(self) -> bool:
+        existing = await self._get_collection_meta("rotation_pools")
+        if existing is not None:
+            return True
+
+        # Detect schema key style from leads or default to 'fields'
+        ref = await self._get_collection_meta("leads")
+        fields_key = (
+            "fields"
+            if not ref or ("fields" in ref and isinstance(ref["fields"], list))
+            else "schema"
+        )
+        specs = [
+            ("name", "text", True),
+            ("strategy", "text", False),
+            ("sender_ids", "json", False),
+            ("active", "bool", False),
+            ("last_sender_index", "number", False),
+            ("total_sent", "number", False),
+        ]
+        built = [
+            (
+                {"name": n, "type": t, "required": r}
+                if fields_key == "fields"
+                else {"name": n, "type": t, "required": r, "options": {}}
+            )
+            for n, t, r in specs
+        ]
+        payload = {
+            "name": "rotation_pools",
+            "type": "base",
+            fields_key: built,
+            "listRule": "",
+            "viewRule": "",
+            "createRule": "",
+            "updateRule": "",
+            "deleteRule": "",
+        }
+        resp = await self._request("POST", "/api/collections", json_body=payload)
+        if resp.status_code < 400:
+            logger.info("Created PocketBase 'rotation_pools' collection.")
+            return True
+        logger.warning(
+            "Could not create PocketBase 'rotation_pools' collection (%s): %s",
+            resp.status_code,
+            resp.text,
+        )
+        return False
+
+    async def ensure_schema_extensions(self) -> bool:
         if self._leads_schema_ensured:
             return True
 
@@ -559,68 +701,43 @@ class PocketBaseClient:
             if self._leads_schema_ensured:
                 return True
             try:
-                col_data: Optional[dict[str, Any]] = None
-                resp = await self._request("GET", "/api/collections/leads")
-                if resp.status_code == 200:
-                    parsed = resp.json()
-                    if isinstance(parsed, dict) and parsed.get("name") == "leads":
-                        col_data = parsed
-                if col_data is None:
-                    list_resp = await self._request(
-                        "GET", "/api/collections", params={"perPage": 200}
-                    )
-                    if list_resp.status_code == 200:
-                        for item in list_resp.json().get("items", []) or []:
-                            if isinstance(item, dict) and item.get("name") == "leads":
-                                col_data = item
-                                break
-                if col_data is None:
-                    return False
-
-                fields_key = (
-                    "fields"
-                    if "fields" in col_data and isinstance(col_data["fields"], list)
-                    else "schema"
+                ok_leads = await self._ensure_collection_fields(
+                    "leads",
+                    [
+                        ("source_url", "text", False),
+                        ("buyer_stage", "text", False),
+                        ("sequence_step", "number", False),
+                        ("max_sequence_steps", "number", False),
+                        ("next_followup_at", "text", False),
+                    ],
                 )
-                current_fields = list(col_data.get(fields_key) or [])
-                existing_names = {
-                    f.get("name") for f in current_fields if isinstance(f, dict)
-                }
-                if "source_url" in existing_names:
+                await self._ensure_collection_fields(
+                    "click_events",
+                    [
+                        ("sent_at", "text", False),
+                        ("opened_at", "text", False),
+                        ("clicked_at", "text", False),
+                        ("open_count", "number", False),
+                        ("click_count", "number", False),
+                    ],
+                )
+                await self._ensure_collection_fields(
+                    "campaigns",
+                    [
+                        ("rotation_pool_id", "text", False),
+                        ("max_sequence_steps", "number", False),
+                    ],
+                )
+                await self._ensure_rotation_pools_collection()
+                if ok_leads:
                     self._leads_schema_ensured = True
-                    return True
-
-                new_field: dict[str, Any] = (
-                    {"name": "source_url", "type": "text", "required": False}
-                    if fields_key == "fields"
-                    else {
-                        "name": "source_url",
-                        "type": "text",
-                        "required": False,
-                        "options": {},
-                    }
-                )
-                col_id = str(col_data.get("id") or "leads")
-                patch_resp = await self._request(
-                    "PATCH",
-                    f"/api/collections/{col_id}",
-                    json_body={fields_key: current_fields + [new_field]},
-                )
-                if patch_resp.status_code < 400:
-                    self._leads_schema_ensured = True
-                    logger.info(
-                        "Ensured 'source_url' text field exists on PocketBase 'leads' collection."
-                    )
-                    return True
-                logger.warning(
-                    "Could not patch PocketBase 'leads' schema for source_url (%s): %s",
-                    patch_resp.status_code,
-                    patch_resp.text,
-                )
-                return False
+                return ok_leads
             except Exception as exc:
-                logger.warning("Skipping PocketBase leads schema check: %s", exc)
+                logger.warning("Skipping PocketBase schema extension check: %s", exc)
                 return False
+
+    async def ensure_leads_source_url_field(self) -> bool:
+        return await self.ensure_schema_extensions()
 
 
 pb = PocketBaseClient(POCKETBASE_URL, POCKETBASE_ADMIN_EMAIL, POCKETBASE_ADMIN_PASSWORD)
@@ -682,6 +799,258 @@ def append_tracking_params(dest_url: str, click_id: str) -> str:
         return f"{dest_url}{sep}s1={click_id}"
 
 
+def _clamp_sequence_steps(val: Any) -> int:
+    try:
+        num = int(val)
+    except Exception:
+        num = DEFAULT_SEQUENCE_STEPS
+    if num <= 0:
+        return DEFAULT_SEQUENCE_STEPS
+    return max(1, min(10, num))
+
+
+def _followup_delay_days(completed_step: int) -> int:
+    idx = max(0, min(len(FOLLOWUP_CADENCE_DAYS) - 1, completed_step - 1))
+    return FOLLOWUP_CADENCE_DAYS[idx]
+
+
+def _infer_buyer_stage(
+    lead: dict[str, Any], offer_niche: str = "", offer_name: str = ""
+) -> tuple[str, str]:
+    existing = str(lead.get("buyer_stage") or "").strip().title()
+    if existing in ("Awareness", "Comparison", "Decision"):
+        return existing, "Preserved existing buyer_stage signal"
+
+    raw_tags = lead.get("tags")
+    tags_str = " ".join(str(t) for t in raw_tags) if isinstance(raw_tags, list) else str(raw_tags or "")
+    hay = " ".join(
+        [
+            str(lead.get("email") or ""),
+            str(lead.get("company") or ""),
+            str(lead.get("niche") or ""),
+            str(lead.get("source_url") or ""),
+            tags_str,
+            offer_niche,
+            offer_name,
+        ]
+    ).lower()
+
+    decision_kw = (
+        "quote", "pricing", "book", "schedule", "emergency", "repair",
+        "install", "hire", "buy", "consultation", "estimate", "discount",
+        "deal", "contractor", "service",
+    )
+    comparison_kw = (
+        "compare", "best", "review", "top", "agency", "solutions",
+        "partners", "directory", "guide", "alternatives", "vs", "audit",
+    )
+    for kw in decision_kw:
+        if kw in hay:
+            return "Decision", f"Matched high-intent buying signal '{kw}'"
+    for kw in comparison_kw:
+        if kw in hay:
+            return "Comparison", f"Matched active evaluation signal '{kw}'"
+    return "Awareness", "Early discovery profile — leading with value & curiosity"
+
+
+def _serialize_rotation_pool(rec: dict[str, Any]) -> dict[str, Any]:
+    strategy = str(rec.get("strategy") or "round_robin").strip()
+    if strategy not in ("round_robin", "domain_balanced", "least_used"):
+        strategy = "round_robin"
+    sender_ids_raw = rec.get("sender_ids")
+    sender_ids = (
+        [str(s) for s in sender_ids_raw if str(s).strip()]
+        if isinstance(sender_ids_raw, list)
+        else []
+    )
+    try:
+        last_idx = int(rec.get("last_sender_index")) if rec.get("last_sender_index") is not None else -1
+    except Exception:
+        last_idx = -1
+    try:
+        total_sent = max(0, int(rec.get("total_sent") or 0))
+    except Exception:
+        total_sent = 0
+    return {
+        "id": str(rec.get("id") or ""),
+        "name": str(rec.get("name") or "Untitled Pool"),
+        "strategy": strategy,
+        "sender_ids": sender_ids,
+        "active": rec.get("active") is not False,
+        "last_sender_index": last_idx,
+        "total_sent": total_sent,
+        "created_at": str(rec.get("created_at") or rec.get("created") or iso_now()),
+        "updated_at": str(rec.get("updated_at") or rec.get("updated") or ""),
+    }
+
+
+def _select_next_pool_sender(
+    members: list[dict[str, Any]],
+    strategy: str,
+    last_sender_index: int,
+    prev_domain: str,
+    domain_last_step: dict[str, int],
+    step_num: int,
+    domain_policies: dict[str, dict[str, Any]],
+    goal: dict[str, Any],
+) -> tuple[Optional[dict[str, Any]], int, str]:
+    goal_cap = max(1, int(goal.get("max_daily_emails") or 200))
+    eligible: list[tuple[int, dict[str, Any], str, int]] = []
+    for idx, s in enumerate(members):
+        if str(s.get("status") or "active").lower() == "paused":
+            continue
+        if not str(s.get("host") or "").strip():
+            continue
+        dom = get_sender_domain(s)
+        dom_pol = domain_policies.get(dom, {})
+        eff_limit = calc_effective_daily_limit(s)
+        dom_ceiling = max(1, int(dom_pol.get("domain_daily_ceiling") or 250))
+        hard_cap = min(eff_limit, goal_cap, dom_ceiling)
+        sent_today = int(s.get("sent_today") or 0)
+        if sent_today < hard_cap:
+            eligible.append((idx, s, dom, hard_cap))
+
+    if not eligible:
+        return None, last_sender_index, prev_domain
+
+    if strategy == "domain_balanced":
+        chosen_tuple = min(
+            eligible,
+            key=lambda item: (
+                1 if item[2] == prev_domain else 0,
+                domain_last_step.get(item[2], 0),
+                int(item[1].get("sent_today") or 0),
+                item[0],
+            ),
+        )
+    elif strategy == "least_used":
+        chosen_tuple = min(
+            eligible,
+            key=lambda item: (
+                round(int(item[1].get("sent_today") or 0) / max(1, item[3]), 6),
+                1 if item[2] == prev_domain else 0,
+                item[0],
+            ),
+        )
+    else:
+        # round_robin: pick first eligible strictly after last_sender_index, wrapping around
+        total = len(members)
+        eligible_by_idx = {item[0]: item for item in eligible}
+        chosen_tuple = eligible[0]
+        start_idx = last_sender_index if last_sender_index >= 0 else -1
+        for offset in range(1, total + 1):
+            probe = (start_idx + offset) % total
+            if probe in eligible_by_idx:
+                chosen_tuple = eligible_by_idx[probe]
+                break
+
+    chosen_idx, chosen_sender, chosen_domain, _ = chosen_tuple
+    domain_last_step[chosen_domain] = step_num
+    return chosen_sender, chosen_idx, chosen_domain
+
+
+def _parse_iso_dt(raw: Any) -> Optional[datetime]:
+    val = str(raw or "").strip()
+    if not val:
+        return None
+    try:
+        dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+def compute_engagement_maturity(
+    events: list[dict[str, Any]], campaign_id: str = ""
+) -> dict[str, Any]:
+    now = utc_now()
+    parsed_rows: list[tuple[datetime, Optional[datetime], Optional[datetime]]] = []
+    for ev in events:
+        sent_dt = _parse_iso_dt(ev.get("sent_at") or ev.get("created"))
+        if not sent_dt:
+            continue
+        open_dt = _parse_iso_dt(ev.get("opened_at"))
+        click_dt = _parse_iso_dt(ev.get("clicked_at"))
+        if not open_dt and int(ev.get("open_count") or 0) > 0:
+            open_dt = _parse_iso_dt(ev.get("updated")) or sent_dt
+        if not click_dt and int(ev.get("click_count") or 0) > 0:
+            click_dt = _parse_iso_dt(ev.get("updated")) or sent_dt
+        if click_dt and not open_dt:
+            open_dt = click_dt
+        parsed_rows.append((sent_dt, open_dt, click_dt))
+
+    cohorts: list[dict[str, Any]] = []
+    for hours in (2, 6, 12):
+        horizon_secs = hours * 3600.0
+        eligible = 0
+        opens = 0
+        clicks = 0
+        for sent_dt, open_dt, click_dt in parsed_rows:
+            if (now - sent_dt).total_seconds() >= 0:
+                eligible += 1
+            if open_dt is not None and 0 <= (open_dt - sent_dt).total_seconds() <= horizon_secs:
+                opens += 1
+            if click_dt is not None and 0 <= (click_dt - sent_dt).total_seconds() <= horizon_secs:
+                clicks += 1
+
+        open_rate = round((opens / eligible) * 100, 1) if eligible > 0 else 0.0
+        click_rate = round((clicks / eligible) * 100, 1) if eligible > 0 else 0.0
+        ctor = round((clicks / opens) * 100, 1) if opens > 0 else 0.0
+        cohorts.append(
+            {
+                "window": f"{hours}h",
+                "hours": hours,
+                "eligible": eligible,
+                "opens": opens,
+                "clicks": clicks,
+                "open_rate_pct": open_rate,
+                "click_rate_pct": click_rate,
+                "ctor_pct": ctor,
+            }
+        )
+
+    total_sent = len(parsed_rows)
+    total_opened = sum(1 for _, o, _ in parsed_rows if o is not None)
+    total_clicked = sum(1 for _, _, c in parsed_rows if c is not None)
+
+    peak_window = "6h"
+    if total_sent > 0:
+        # Find window with largest incremental gain in opens/clicks
+        prev_o = 0
+        best_gain = -1
+        for c in cohorts:
+            gain = int(c["opens"]) - prev_o
+            prev_o = int(c["opens"])
+            if gain >= best_gain:
+                best_gain = gain
+                peak_window = str(c["window"])
+
+    if total_sent == 0:
+        recommendation = "Send your first wave to capture real 2h, 6h, and 12h engagement maturity benchmarks."
+    else:
+        c2, c6, c12 = cohorts[0], cohorts[1], cohorts[2]
+        recommendation = (
+            f"Peak engagement velocity settles by the {peak_window} mark "
+            f"({c2['open_rate_pct']}% at 2h -> {c6['open_rate_pct']}% at 6h -> {c12['open_rate_pct']}% at 12h). "
+            "Wait at least 6h–12h after wave launch before evaluating A/B winners."
+        )
+
+    return {
+        "campaign_id": campaign_id,
+        "total_sent": total_sent,
+        "total_opened": total_opened,
+        "total_clicked": total_clicked,
+        "overall_open_rate_pct": round((total_opened / total_sent) * 100, 1) if total_sent else 0.0,
+        "overall_click_rate_pct": round((total_clicked / total_sent) * 100, 1) if total_sent else 0.0,
+        "cohorts": cohorts,
+        "peak_window": peak_window,
+        "recommendation": recommendation,
+        "source": "live" if total_sent > 0 else "empty",
+    }
+
+
 # ---------------------------------------------------------------------------
 # Deterministic Policy Engine (LLM cannot bypass these checks)
 # ---------------------------------------------------------------------------
@@ -737,27 +1106,58 @@ class PolicyEngine:
                 f"Blocked by Global Suppression ({suppressed.get('reason', 'suppressed')})",
             )
 
-        # 2. Sequence Paused Check (replied / manually halted)
-        if lead.get("sequence_paused"):
-            return False, "Sequence paused automatically (lead already replied or opted out)"
+        # 2. Sequence Paused or Halted Status Check
+        raw_seq_status = str(lead.get("sequence_status") or "new").strip().lower()
+        if lead.get("sequence_paused") or raw_seq_status in (
+            "skipped",
+            "paused",
+            "suppressed",
+            "bounced",
+            "completed",
+            "replied_not_interested",
+            "replied_bounce",
+        ):
+            return False, f"Sequence halted ({raw_seq_status or 'paused'})"
 
-        # 3. 14-Day Cross-Offer Cooldown
+        # 3. Multi-Touch Follow-Up Cadence (Same Offer) OR 14-Day Cross-Offer Cooldown
         last_emailed_at = lead.get("last_emailed_at")
         last_offer_id = str(lead.get("last_offer_id") or "")
-        if last_emailed_at and last_offer_id and last_offer_id != str(target_offer_id or ""):
+        target_id_str = str(target_offer_id or "")
+        if last_emailed_at and last_offer_id and last_offer_id != target_id_str:
             try:
-                last_dt = datetime.fromisoformat(str(last_emailed_at).replace("Z", "+00:00"))
-                if last_dt.tzinfo is None:
-                    last_dt = last_dt.replace(tzinfo=timezone.utc)
-                days_since = (utc_now() - last_dt).total_seconds() / 86400.0
-                if days_since < COOLDOWN_DAYS:
-                    remaining = max(1, int(math.ceil(COOLDOWN_DAYS - days_since)))
-                    return (
-                        False,
-                        f"14-day cross-offer cooldown active ({remaining}d remaining before promoting another offer)",
-                    )
+                last_dt = _parse_iso_dt(last_emailed_at)
+                if last_dt is not None:
+                    days_since = (utc_now() - last_dt).total_seconds() / 86400.0
+                    if days_since < COOLDOWN_DAYS:
+                        remaining = max(1, int(math.ceil(COOLDOWN_DAYS - days_since)))
+                        return (
+                            False,
+                            f"14-day cross-offer cooldown active ({remaining}d remaining before promoting another offer)",
+                        )
             except Exception:
                 pass
+        elif last_offer_id == target_id_str and (
+            last_emailed_at or int(lead.get("sequence_step") or 0) > 0
+        ):
+            max_steps = _clamp_sequence_steps(
+                lead.get("max_sequence_steps") or campaign.get("max_sequence_steps") or DEFAULT_SEQUENCE_STEPS
+            )
+            current_step = max(
+                int(lead.get("sequence_step") or 0),
+                1 if last_emailed_at else 0,
+            )
+            if current_step >= max_steps:
+                return False, f"Completed {max_steps}-touch sequence for this offer"
+            next_due = _parse_iso_dt(lead.get("next_followup_at"))
+            if next_due is None:
+                last_dt = _parse_iso_dt(last_emailed_at)
+                if last_dt is not None:
+                    next_due = last_dt + timedelta(days=_followup_delay_days(current_step))
+            if next_due is not None and next_due > utc_now():
+                return (
+                    False,
+                    f"Follow-up Step {current_step + 1}/{max_steps} scheduled for {next_due.strftime('%b %d')}",
+                )
 
         # 4. Bounce Auto-Kill Guardrail (>= 3.0% or domain max)
         max_bounce = float(
@@ -1375,6 +1775,7 @@ async def send_smtp_email(
     to_email: str,
     subject: str,
     body_text: str,
+    html_body: Optional[str] = None,
 ) -> tuple[bool, str]:
     host = str(sender.get("host") or "").strip()
     port = int(sender.get("port") or 587)
@@ -1391,6 +1792,8 @@ async def send_smtp_email(
     msg["To"] = to_email
     msg["Subject"] = subject
     msg.set_content(body_text)
+    if html_body:
+        msg.add_alternative(html_body, subtype="html")
 
     try:
         use_tls = port == 465
@@ -1448,12 +1851,14 @@ _BROAD_DIRECTORY_DOMAINS = {
 
 _DISTINCT_URL_NICHE_TOPICS = {
     "tennis", "golf", "soccer", "baseball", "basketball", "hockey", "fishing",
-    "hunting", "automotive", "autorepair", "mechanic", "tires", "dealership",
-    "roofing", "plumbing", "hvac", "painting", "remodeling", "landscaping",
-    "bathtub", "refinishing", "cleaning", "dental", "dentist", "legal",
-    "attorney", "lawyer", "realty", "realestate", "mortgage", "crypto",
-    "casino", "jewelry", "fashion", "bakery", "pizza", "restaurant", "pets",
-    "veterinary", "wedding", "photography",
+    "hunting", "automotive", "autorepair", "auto", "repair", "mechanic", "tires",
+    "dealership", "fitness", "weight", "gym", "yoga", "nutrition", "supplements",
+    "roofing", "roof", "plumbing", "plumber", "hvac", "painting", "paintings",
+    "remodeling", "landscaping", "bathtub", "refinishing", "cleaning", "solar",
+    "dental", "dentist", "legal", "attorney", "lawyer", "realty", "realestate",
+    "mortgage", "insurance", "software", "saas", "crypto", "casino", "jewelry",
+    "fashion", "bakery", "pizza", "restaurant", "pets", "veterinary", "wedding",
+    "photography", "salon", "spa",
 }
 
 
@@ -1513,6 +1918,7 @@ def _fallback_check_relevance(
             "action": "send",
             "relevant": True,
             "relevance_score": 70,
+            "website_niche": src_host or "",
             "reason": f"Broad offer '{offer_name or offer_niche}' accepts lead niche '{business_niche or 'Unknown'}'",
         }
 
@@ -1522,6 +1928,8 @@ def _fallback_check_relevance(
         if len(w) >= 3
     }
 
+    website_aligned = False
+    is_broad_directory = False
     if src_host:
         is_broad_directory = (
             src_host in _BROAD_DIRECTORY_DOMAINS
@@ -1537,24 +1945,29 @@ def _fallback_check_relevance(
                     "action": "skip",
                     "relevant": False,
                     "relevance_score": 10,
+                    "website_niche": topic_str,
                     "reason": (
-                        f"Source website '{src_host}' indicates unrelated niche ({topic_str}) "
+                        f"Website Niche Analysis: source website '{src_host}' indicates unrelated niche ({topic_str}) "
                         f"and does not align with '{offer_niche}' offer intent"
                     ),
                 }
             if dom_tokens & target_words:
-                return {
-                    "action": "send",
-                    "relevant": True,
-                    "relevance_score": 90,
-                    "reason": f"Source website '{src_host}' aligns with campaign offer niche '{offer_niche}'",
-                }
+                website_aligned = True
 
     if not bn:
+        if website_aligned:
+            return {
+                "action": "send",
+                "relevant": True,
+                "relevance_score": 90,
+                "website_niche": src_host,
+                "reason": f"Website Niche Analysis: source website '{src_host}' aligns with campaign offer niche '{offer_niche}'",
+            }
         return {
             "action": "skip",
             "relevant": False,
             "relevance_score": 25,
+            "website_niche": src_host or "",
             "reason": f"No identifiable business niche to match target offer niche '{offer_niche}'",
         }
 
@@ -1563,7 +1976,12 @@ def _fallback_check_relevance(
             "action": "send",
             "relevant": True,
             "relevance_score": 92,
-            "reason": f"Lead niche '{business_niche}' matches campaign offer niche '{offer_niche}'",
+            "website_niche": src_host or "",
+            "reason": (
+                f"Lead niche '{business_niche}' and source website '{src_host}' align with '{offer_niche}'"
+                if website_aligned
+                else f"Lead niche '{business_niche}' matches campaign offer niche '{offer_niche}'"
+            ),
         }
 
     bn_words = {w for w in bn.replace("/", " ").replace("&", " ").split() if len(w) >= 3}
@@ -1572,6 +1990,7 @@ def _fallback_check_relevance(
             "action": "send",
             "relevant": True,
             "relevance_score": 85,
+            "website_niche": src_host or "",
             "reason": f"Lead niche '{business_niche}' overlaps with '{offer_niche}'",
         }
 
@@ -1579,6 +1998,7 @@ def _fallback_check_relevance(
         "action": "skip",
         "relevant": False,
         "relevance_score": 15,
+        "website_niche": src_host or "",
         "reason": f"Mismatch: sending '{offer_niche}' offer to '{business_niche}' lead",
     }
 
@@ -1673,9 +2093,9 @@ AGENT_TOOLS = [
         "function": {
             "name": "check_relevance",
             "description": (
-                "Compare a lead's inferred business_niche AND optional source_url website against the campaign's offer_niche "
-                "using LLM reasoning. Flags niche or source website mismatches (e.g., Fitness offer vs tennis-pro-shop.com, "
-                "or Roofing offer vs Plumbing lead) as action='skip' and logs the reason."
+                "Compare a lead's inferred business_niche and optional source_url website against the campaign's offer_niche "
+                "using Website Niche Analysis and LLM reasoning. Flags niche or source website mismatches "
+                "(e.g., Fitness offer vs tennis-pro-shop.com, or Roofing offer vs Plumbing lead) as action='skip' and logs the reason."
             ),
             "parameters": {
                 "type": "object",
@@ -1687,7 +2107,7 @@ AGENT_TOOLS = [
                     "lead_email": {"type": "string"},
                     "source_url": {
                         "type": "string",
-                        "description": "Optional website URL or domain where the lead was scraped from.",
+                        "description": "Optional source website URL or domain where the lead was scraped from, used for Website Niche Analysis.",
                     },
                     "campaign_id": {"type": "string"},
                 },
@@ -1767,15 +2187,17 @@ AGENT_TOOLS = [
         "function": {
             "name": "generate_and_dispatch_wave",
             "description": (
-                "Dispatch personalized CPA emails for a campaign. Automatically executes the 3-step AI pipeline per eligible lead: "
-                "1) infer_lead_context -> 2) check_relevance -> 3) write_icebreaker, while strictly enforcing Global Suppression, "
-                "14-day cross-offer cooldown, bounce thresholds, and warm-up caps."
+                "Dispatch personalized CPA emails or scheduled 7-10 touch follow-ups across a multi-sender rotation pool. "
+                "Executes infer_lead_context -> check_relevance (with source_url Website Niche Analysis) -> buyer-stage email copywriting "
+                "under Global Suppression, 14-day cross-offer cooldown, bounce thresholds, and per-inbox warm-up caps."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "campaign_id": {"type": "string"},
                     "max_leads": {"type": "integer"},
+                    "max_sequence_steps": {"type": "integer"},
+                    "rotation_pool_id": {"type": "string"},
                 },
                 "required": ["campaign_id"],
             },
@@ -1897,23 +2319,27 @@ class GroqAutonomousAgent:
         offer_name: str = "",
         company_name: str = "",
         lead_email: str = "",
-        source_url: str = "",
+        source_url: Optional[str] = None,
     ) -> dict[str, Any]:
         bn = str(business_niche or "").strip()
         on = str(offer_niche or "").strip()
         of_name = str(offer_name or "").strip()
         src_url = str(source_url or "").strip()
+        src_domain = _extract_source_domain(src_url)
 
         if GROQ_API_KEY:
             try:
-                source_url_prompt = ""
-                if src_url:
-                    source_url_prompt = (
-                        " You are also a Website Niche Analyst. Analyze the provided source_url domain "
-                        "(e.g., tennis-pro-shop.com vs fitness-blender.com). If the offer niche is 'Fitness/Lose Weight' "
-                        "but the source_url indicates a completely unrelated niche like 'Tennis Equipment' or 'Auto Repair', "
-                        "set action='skip' and explain that the source website does not align with the offer intent. "
-                        "Only set action='send' if the source website's likely content aligns with the offer niche or is a broad local business directory."
+                website_analysis_rules = (
+                    "Website Niche Analysis (mandatory whenever source_url is provided): "
+                    "1) Inspect the source_url domain, subdomain, and path (for example, 'tennis-pro-shop.com' vs 'fitness-blender.com') to infer the source website's likely content and primary industry niche ('website_niche'). "
+                    "2) Compare the source URL's likely content and niche directly with the campaign's offer_niche and offer_name. "
+                    "3) Even if the email string looks clean or a keyword matched during scraping, if the source URL's likely content indicates an unrelated niche (for example, offer_niche='Fitness / Lose Weight' vs source_url='tennis-pro-shop.com' or 'autorepair-hub.com'), "
+                    "you MUST set action='skip', relevant=false, and explain in 'reason' that Website Niche Analysis found the source website's likely content does not align with the campaign's offer niche. "
+                    "4) Only set action='send' if BOTH the lead's business_niche fits AND the source URL's likely content aligns with the offer's industry niche or is a broad local business directory (such as yelp.com, yellowpages.com, bbb.org, google.com, facebook.com, linkedin.com)."
+                )
+                if not src_url:
+                    website_analysis_rules = (
+                        "Website Niche Analysis: If source_url is not provided, set website_niche='' and evaluate relevance strictly from Lead Business Niche, Company, and Email."
                     )
 
                 client = AsyncGroq(api_key=GROQ_API_KEY)
@@ -1925,13 +2351,13 @@ class GroqAutonomousAgent:
                         {
                             "role": "system",
                             "content": (
-                                "You are a strict B2B CPA campaign relevance filter protecting domain reputation. "
+                                "You are a strict B2B CPA campaign relevance filter and Website Niche Analyst protecting domain reputation. "
                                 "Compare the lead's inferred business_niche (and company_name/email) against the campaign's offer_niche and offer_name. "
-                                "Set action='send' ONLY if the offer genuinely fits the lead's trade or closely adjacent trade, OR if the campaign offer_niche is explicitly broad/general B2B. "
-                                "Set action='skip' whenever they do not align (for example: sending a 'Roofing' offer to a 'Plumbing' lead, or sending a home-services offer to an unrelated/unknown inbox)."
-                                f"{source_url_prompt} "
+                                "Set action='send' ONLY if the offer genuinely fits the lead's trade/industry or closely adjacent trade, OR if the campaign offer_niche is explicitly broad/general B2B. "
+                                "Set action='skip' whenever they do not align (for example: sending a 'Roofing' offer to a 'Plumbing' lead, or sending a home-services offer to an unrelated/unknown inbox). "
+                                f"{website_analysis_rules} "
                                 "Return strict JSON: "
-                                '{"action": "send"|"skip", "relevant": true|false, "relevance_score": 0-100, "reason": "clear 1-sentence reason"}.'
+                                '{"action": "send"|"skip", "relevant": true|false, "relevance_score": 0-100, "website_niche": "inferred website niche or empty string", "reason": "clear 1-sentence reason"}.'
                             ),
                         },
                         {
@@ -1941,6 +2367,7 @@ class GroqAutonomousAgent:
                                 f"Lead Company: {company_name or 'Unknown'}\n"
                                 f"Lead Business Niche: {bn or 'Unknown'}\n"
                                 f"Source Website URL: {src_url or '(not provided)'}\n"
+                                f"Source Website Domain: {src_domain or '(not provided)'}\n"
                                 f"Campaign Offer Name: {of_name or 'Partner Offer'}\n"
                                 f"Campaign Offer Niche: {on or 'General'}"
                             ),
@@ -1953,15 +2380,17 @@ class GroqAutonomousAgent:
                 action = "send" if (action_raw == "send" or (action_raw != "skip" and relevant)) else "skip"
                 relevant = action == "send"
                 try:
-                    score = max(0, min(100, int(parsed.get("relevance_score") or (88 if relevant else 15))))
+                    raw_score = parsed.get("relevance_score")
+                    score = max(0, min(100, int(raw_score if raw_score is not None else (88 if relevant else 15))))
                 except Exception:
                     score = 88 if relevant else 15
+                website_niche = str(parsed.get("website_niche") or src_domain or "").strip()
                 reason = str(
                     parsed.get("reason")
                     or (
                         f"Matched '{bn}' with '{on or of_name}'"
                         if relevant
-                        else f"Skipped: '{bn or src_url or 'Unknown'}' does not match '{on or of_name}'"
+                        else f"Skipped: '{bn or src_domain or src_url or 'Unknown'}' does not match '{on or of_name}'"
                     )
                 ).strip()
                 return {
@@ -1972,6 +2401,8 @@ class GroqAutonomousAgent:
                     "business_niche": bn,
                     "offer_niche": on,
                     "source_url": src_url,
+                    "source_domain": src_domain,
+                    "website_niche": website_niche,
                 }
             except Exception as exc:
                 logger.warning("Groq check_relevance fallback: %s", exc)
@@ -1980,6 +2411,7 @@ class GroqAutonomousAgent:
         fb["business_niche"] = bn
         fb["offer_niche"] = on
         fb["source_url"] = src_url
+        fb["source_domain"] = src_domain
         return fb
 
     async def _llm_write_icebreaker(
@@ -2455,24 +2887,71 @@ class GroqAutonomousAgent:
             return summary
 
         if tool_name == "generate_and_dispatch_wave":
+            await pb.ensure_schema_extensions()
             cid = str(args.get("campaign_id") or "")
             max_leads = min(20, max(1, int(args.get("max_leads") or 5)))
             camp = await pb.get_record("campaigns", cid)
             if not camp:
                 return {"ok": False, "error": f"Campaign {cid} not found"}
 
-            sender = (
-                await pb.get_record("senders", str(camp.get("sender_id") or ""))
-                if camp.get("sender_id")
-                else None
+            max_sequence_steps = _clamp_sequence_steps(
+                args.get("max_sequence_steps")
+                or camp.get("max_sequence_steps")
+                or DEFAULT_SEQUENCE_STEPS
             )
-            dom = get_sender_domain(sender) if sender else "default"
-            dom_pols = await pb.list_records(
-                "domain_policies", filter_expr=f'domain = "{pb_escape(dom)}"', per_page=1
-            )
-            dom_policy = dom_pols[0] if dom_pols else None
 
-            leads = await pb.list_records("leads", per_page=50)
+            all_senders = await pb.list_records("senders", per_page=100)
+            senders_by_id = {
+                str(s.get("id")): s for s in all_senders if s.get("id")
+            }
+            pol_rows = await pb.list_records("domain_policies", per_page=100)
+            dom_policies = {
+                str(p.get("domain") or "").strip().lower(): p for p in pol_rows
+            }
+
+            pool_id = str(
+                args.get("rotation_pool_id") or camp.get("rotation_pool_id") or ""
+            ).strip()
+            active_pool: Optional[dict[str, Any]] = None
+            if pool_id:
+                active_pool = await pb.get_record("rotation_pools", pool_id)
+            if active_pool is None:
+                pools = await pb.list_records("rotation_pools", per_page=50)
+                active_pool = next(
+                    (p for p in pools if p.get("active") is not False), None
+                )
+
+            pool_members: list[dict[str, Any]] = []
+            pool_strategy = "round_robin"
+            pool_last_idx = -1
+            if active_pool:
+                pool_strategy = str(active_pool.get("strategy") or "round_robin")
+                if pool_strategy not in ("round_robin", "domain_balanced", "least_used"):
+                    pool_strategy = "round_robin"
+                pool_last_idx = int(active_pool.get("last_sender_index") or -1)
+                raw_ids = active_pool.get("sender_ids")
+                if isinstance(raw_ids, list):
+                    for sid in raw_ids:
+                        s_obj = senders_by_id.get(str(sid))
+                        if s_obj and s_obj.get("host"):
+                            pool_members.append(s_obj)
+
+            if not pool_members and camp.get("sender_id"):
+                camp_sender = senders_by_id.get(str(camp.get("sender_id"))) or await pb.get_record(
+                    "senders", str(camp.get("sender_id") or "")
+                )
+                if camp_sender:
+                    pool_members.append(camp_sender)
+
+            if not pool_members:
+                pool_members = [
+                    s
+                    for s in all_senders
+                    if str(s.get("status") or "active").lower() != "paused"
+                    and str(s.get("host") or "").strip()
+                ]
+
+            leads = await pb.list_all_records("leads", sort="-created")
             offer_id = str(camp.get("offer_id") or cid)
             offer = await pb.get_record("offers", offer_id) if camp.get("offer_id") else None
             dest_url = str((offer or {}).get("tracking_url") or "")
@@ -2488,34 +2967,63 @@ class GroqAutonomousAgent:
             blocked_count = 0
             skipped_low_relevance = 0
             blocked_reasons: list[str] = []
+            prev_domain = ""
+            domain_last_step: dict[str, int] = {}
+            rotations_used: list[str] = []
 
             for lead in leads:
                 if sent_count >= max_leads:
                     break
 
-                # Deterministic Guardrails FIRST (Global Suppression, 14d cooldown, bounce, warm-up caps)
+                chosen_sender, next_pool_idx, chosen_dom = _select_next_pool_sender(
+                    pool_members,
+                    pool_strategy,
+                    pool_last_idx,
+                    prev_domain,
+                    domain_last_step,
+                    sent_count + 1,
+                    dom_policies,
+                    goal,
+                )
+                dom_policy = dom_policies.get(chosen_dom) if chosen_sender else None
+
+                # Deterministic Guardrails FIRST (Global Suppression, cadence, cooldown, bounce, warm-up caps)
                 allowed, why_msg = await PolicyEngine.check_lead_eligibility(
-                    lead, offer_id, camp, sender, goal, dom_policy
+                    lead, offer_id, camp, chosen_sender, goal, dom_policy
                 )
                 if not allowed:
                     blocked_count += 1
                     blocked_reasons.append(why_msg)
                     continue
 
-                if not sender or not sender.get("host"):
+                if not chosen_sender or not chosen_sender.get("host"):
                     blocked_count += 1
-                    blocked_reasons.append("No active SMTP host configured on sender")
+                    blocked_reasons.append("No eligible SMTP sender with remaining warm-up capacity")
                     continue
 
                 lead_email_clean = str(lead.get("email") or "").strip().lower()
                 lead_source_url = str(
                     lead.get("source_url")
                     or lead.get("website")
+                    or lead.get("scraped_from")
                     or lead.get("url")
+                    or lead.get("domain")
                     or ""
                 ).strip()
 
-                # Pipeline Step 1: Infer Context
+                # Determine follow-up touch step for this offer
+                lead_last_offer = str(lead.get("last_offer_id") or "")
+                lead_seq_step = max(
+                    int(lead.get("sequence_step") or 0),
+                    1 if (lead_last_offer == offer_id and lead.get("last_emailed_at")) else 0,
+                )
+                touch_step = (
+                    min(max_sequence_steps, lead_seq_step + 1)
+                    if lead_last_offer == offer_id
+                    else 1
+                )
+
+                # Pipeline Step 1: Infer Context & Buyer Stage
                 ctx = await self.execute_tool(
                     "infer_lead_context",
                     {
@@ -2531,6 +3039,25 @@ class GroqAutonomousAgent:
                 inferred_first = str(ctx.get("first_name") or "")
                 inferred_company = str(ctx.get("company_name") or "")
                 inferred_niche = str(ctx.get("business_niche") or "")
+                buyer_stage, _ = _infer_buyer_stage(
+                    {
+                        **lead,
+                        "company": inferred_company or lead.get("company"),
+                        "niche": inferred_niche or lead.get("niche"),
+                    },
+                    offer_niche=offer_niche,
+                    offer_name=offer_name,
+                )
+
+                inferred_patch: dict[str, Any] = {}
+                if inferred_first and not str(lead.get("first_name") or "").strip():
+                    inferred_patch["first_name"] = inferred_first
+                if inferred_company and not str(lead.get("company") or "").strip():
+                    inferred_patch["company"] = inferred_company
+                if inferred_niche and not str(lead.get("niche") or "").strip():
+                    inferred_patch["niche"] = inferred_niche
+                if buyer_stage and not str(lead.get("buyer_stage") or "").strip():
+                    inferred_patch["buyer_stage"] = buyer_stage
 
                 # Pipeline Step 2: Check Relevance (including Source Website URL validation)
                 rel = await self.execute_tool(
@@ -2552,6 +3079,12 @@ class GroqAutonomousAgent:
                     blocked_reasons.append(
                         f"{lead_email_clean}: skip ({rel.get('reason', 'niche mismatch')})"
                     )
+                    if lead.get("id"):
+                        await pb.update_record(
+                            "leads",
+                            lead["id"],
+                            {**inferred_patch, "sequence_status": "skipped", "sequence_paused": True},
+                        )
                     continue
 
                 # Pipeline Step 3: Write Icebreaker
@@ -2576,6 +3109,7 @@ class GroqAutonomousAgent:
                 tracked_link = (
                     f"{PUBLIC_API_BASE}/api/click/{click_id}" if dest_url else ""
                 )
+                pixel_url = f"{PUBLIC_API_BASE}/api/open/{click_id}"
                 subject, body_text = await self._generate_personalized_email(
                     first_name=inferred_first,
                     company_name=inferred_company,
@@ -2585,9 +3119,37 @@ class GroqAutonomousAgent:
                     offer_niche=offer_niche,
                     ab_hook=ab_hook,
                     tracked_link=tracked_link,
+                    sequence_step=touch_step,
+                    max_sequence_steps=max_sequence_steps,
+                    buyer_stage=buyer_stage,
                 )
 
-                if dest_url:
+                escaped_lines = "<br/>".join(
+                    html_stdlib.escape(line) for line in body_text.splitlines()
+                )
+                html_body = (
+                    "<html><body>"
+                    f"<div style=\"font-family:sans-serif;font-size:14px;line-height:1.5;\">{escaped_lines}</div>"
+                    f"<img src=\"{html_stdlib.escape(pixel_url)}\" width=\"1\" height=\"1\" alt=\"\" style=\"display:none;\" />"
+                    "</body></html>"
+                )
+
+                ok, send_msg = await send_smtp_email(
+                    chosen_sender,
+                    str(lead["email"]),
+                    subject,
+                    body_text,
+                    html_body=html_body,
+                )
+                if ok:
+                    sent_count += 1
+                    pool_last_idx = next_pool_idx
+                    prev_domain = chosen_dom
+                    rotations_used.append(
+                        str(chosen_sender.get("from_email") or chosen_sender.get("label") or chosen_dom)
+                    )
+
+                    now_ts = iso_now()
                     await pb.create_record(
                         "click_events",
                         {
@@ -2597,53 +3159,81 @@ class GroqAutonomousAgent:
                             "lead_email": lead_email_clean,
                             "destination_url": dest_url,
                             "variant": camp.get("ab_winner") or "A",
+                            "sent_at": now_ts,
+                            "opened_at": "",
+                            "clicked_at": "",
+                            "open_count": 0,
+                            "click_count": 0,
                         },
                     )
 
-                ok, send_msg = await send_smtp_email(
-                    sender, str(lead["email"]), subject, body_text
-                )
-                if ok:
-                    sent_count += 1
+                    next_followup = (
+                        (utc_now() + timedelta(days=_followup_delay_days(touch_step))).isoformat()
+                        if touch_step < max_sequence_steps
+                        else ""
+                    )
+                    next_seq_status = (
+                        "completed" if touch_step >= max_sequence_steps else f"step_{touch_step}"
+                    )
                     await pb.update_record(
                         "leads",
                         lead["id"],
                         {
-                            "last_emailed_at": iso_now(),
+                            **inferred_patch,
+                            "buyer_stage": buyer_stage,
+                            "sequence_step": touch_step,
+                            "max_sequence_steps": max_sequence_steps,
+                            "next_followup_at": next_followup,
+                            "last_emailed_at": now_ts,
                             "last_offer_id": offer_id,
                             "click_id": click_id,
-                            "sequence_status": "sent",
+                            "sequence_status": next_seq_status,
+                            "sequence_paused": False,
                         },
                     )
                     next_sent = int(camp.get("sent_today") or 0) + 1
                     camp["sent_today"] = next_sent
                     await pb.update_record("campaigns", cid, {"sent_today": next_sent})
-                    if sender:
-                        sender["sent_today"] = int(sender.get("sent_today") or 0) + 1
-                        await pb.update_record(
-                            "senders", sender["id"], {"sent_today": sender["sent_today"]}
-                        )
+                    chosen_sender["sent_today"] = int(chosen_sender.get("sent_today") or 0) + 1
+                    await pb.update_record(
+                        "senders", chosen_sender["id"], {"sent_today": chosen_sender["sent_today"]}
+                    )
                 else:
                     blocked_count += 1
                     blocked_reasons.append(f"SMTP error: {send_msg}")
 
+            if active_pool and sent_count > 0:
+                await pb.update_record(
+                    "rotation_pools",
+                    active_pool["id"],
+                    {
+                        "last_sender_index": pool_last_idx,
+                        "total_sent": int(active_pool.get("total_sent") or 0) + sent_count,
+                    },
+                )
+
             dur = int((time.perf_counter() - started) * 1000)
             policy_blocked = max(0, blocked_count - skipped_low_relevance)
+            unique_inboxes = len(set(rotations_used))
             await log_decision(
                 campaign_id=cid,
                 campaign_name=offer_name,
                 category="personalization",
                 tool_name=tool_name,
                 policy_status="allowed" if sent_count > 0 else "blocked_by_policy",
-                policy_note="Pipeline: infer_lead_context -> check_relevance -> write_icebreaker + PolicyEngine",
+                policy_note=(
+                    f"Pipeline + Multi-Touch ({max_sequence_steps} steps) + Pool Rotation ({pool_strategy}, {unique_inboxes} inboxes)"
+                ),
                 what=f"Dispatched AI-personalized wave for {offer_name}",
-                why="Executed Infer Context -> Check Relevance -> Write Icebreaker under suppression, cooldown & warm-up guardrails",
-                result=f"{sent_count} sent via SMTP · {skipped_low_relevance} skipped by relevance gate · {policy_blocked} policy-blocked",
+                why="Executed Infer Context -> Check Relevance -> Buyer-Stage Sequence Copy across rotated SMTP senders",
+                result=f"{sent_count} sent across {max(1, unique_inboxes)} inbox(es) · {skipped_low_relevance} skipped by relevance gate · {policy_blocked} policy-blocked",
                 duration_ms=dur,
                 raw_payload={
                     "sent": sent_count,
                     "blocked": blocked_count,
                     "skipped_low_relevance": skipped_low_relevance,
+                    "unique_inboxes": unique_inboxes,
+                    "pool_strategy": pool_strategy,
                     "reasons": blocked_reasons[:8],
                 },
             )
@@ -2652,6 +3242,7 @@ class GroqAutonomousAgent:
                 "sent": sent_count,
                 "blocked": blocked_count,
                 "skipped_low_relevance": skipped_low_relevance,
+                "unique_inboxes": unique_inboxes,
                 "reasons": blocked_reasons[:8],
             }
 
@@ -2668,11 +3259,39 @@ class GroqAutonomousAgent:
         offer_niche: str,
         ab_hook: str,
         tracked_link: str,
+        sequence_step: int = 1,
+        max_sequence_steps: int = DEFAULT_SEQUENCE_STEPS,
+        buyer_stage: str = "Awareness",
     ) -> tuple[str, str]:
         fn = first_name or "there"
         comp = company_name or "your team"
         niche_label = business_niche or offer_niche or "local services"
         cta_line = f"Learn more here: {tracked_link}" if tracked_link else ""
+        step = max(1, min(10, int(sequence_step or 1)))
+        total_steps = _clamp_sequence_steps(max_sequence_steps)
+        stage = buyer_stage if buyer_stage in ("Awareness", "Comparison", "Decision") else "Awareness"
+
+        if step == 1:
+            step_guidance = (
+                f"Touch 1 of {total_steps} (First Outreach · Buyer Stage: {stage}). "
+                "Begin with the exact provided hyper-personalized icebreaker sentence, then align the CTA with the buyer stage "
+                "(Awareness = low-friction benchmark/insight, Comparison = side-by-side ROI fit, Decision = direct fast-start offer)."
+            )
+        elif step <= 4:
+            step_guidance = (
+                f"Touch {step} of {total_steps} (Value-Add Follow-Up · Buyer Stage: {stage}). "
+                "Write a short, friendly follow-up referencing your earlier note and sharing one concrete efficiency/ROI insight for their niche."
+            )
+        elif step < total_steps:
+            step_guidance = (
+                f"Touch {step} of {total_steps} (Social Proof & Objection Check · Buyer Stage: {stage}). "
+                "Keep it brief (under 75 words), address time/risk concerns naturally, and offer an easy 1-click look."
+            )
+        else:
+            step_guidance = (
+                f"Touch {step} of {total_steps} (Respectful Breakup / Final Check-In). "
+                "Politely close the loop with zero pressure and invite them to reply 'no' if timing is not right."
+            )
 
         if GROQ_API_KEY:
             try:
@@ -2686,7 +3305,7 @@ class GroqAutonomousAgent:
                             "role": "system",
                             "content": (
                                 "You write concise, natural B2B/CPA cold emails under 90 words with zero spam words. "
-                                "Begin with the exact provided hyper-personalized icebreaker sentence, then naturally connect it to the offer and tracking URL. "
+                                f"{step_guidance} "
                                 'Return JSON: {"subject": "...", "body": "..."}. Include the exact tracking URL if provided.'
                             ),
                         },
@@ -2694,7 +3313,8 @@ class GroqAutonomousAgent:
                             "role": "user",
                             "content": (
                                 f"Lead first name: {fn}\nCompany: {comp}\nNiche: {niche_label}\n"
-                                f"Required Opening Icebreaker: {icebreaker}\n"
+                                f"Buyer Stage: {stage}\nSequence Step: {step}/{total_steps}\n"
+                                f"Opening Icebreaker (use verbatim on Touch 1): {icebreaker}\n"
                                 f"Offer: {offer_name} ({offer_niche})\nAngle/Hook: {ab_hook}\nTracking Link: {tracked_link}"
                             ),
                         },
@@ -2708,12 +3328,55 @@ class GroqAutonomousAgent:
             except Exception as exc:
                 logger.warning("Groq copy generation fallback: %s", exc)
 
-        subj = f"Quick question for {comp}"
+        if step == 1:
+            subj = (
+                f"{comp} + {offer_name} benchmark"
+                if stage == "Comparison"
+                else (f"Quick slot for {comp}" if stage == "Decision" else f"Quick question for {comp}")
+            )
+            stage_line = (
+                f"Teams comparing {niche_label.lower()} options use {offer_name} to lift qualified conversions cleanly."
+                if stage == "Comparison"
+                else (
+                    f"If {comp} is actively evaluating {offer_name} this week, you can lock in partner terms with zero upfront risk."
+                    if stage == "Decision"
+                    else f"We put together a brief {niche_label.lower()} breakdown around {offer_name} with zero upfront risk."
+                )
+            )
+            body = (
+                f"{icebreaker}\n\n"
+                f"{stage_line}\n\n"
+                f"{cta_line}\n\n"
+                "Worth a quick look this week? Reply 'no' anytime and I will remove you immediately."
+            )
+            return subj, body
+
+        if step <= 4:
+            subj = f"Re: Quick idea for {comp}"
+            body = (
+                f"Hi {fn} — bumping my earlier note for {comp}.\n\n"
+                f"Several {niche_label.lower()} teams found {offer_name} helped capture demand they were previously leaving on the table.\n\n"
+                f"{cta_line}\n\n"
+                "Happy to keep it brief — reply 'no' anytime if this isn't on your radar."
+            )
+            return subj, body
+
+        if step < total_steps:
+            subj = f"{comp} — quick follow-up (#{step})"
+            body = (
+                f"Hi {fn} — just checking back once more for {comp}.\n\n"
+                f"We kept onboarding friction-free for {niche_label.lower()} partners testing {offer_name} ({stage.lower()} stage).\n\n"
+                f"{cta_line}\n\n"
+                "Let me know if timing works, or reply 'no' and I will close your thread."
+            )
+            return subj, body
+
+        subj = f"Closing the loop for {comp}"
         body = (
-            f"{icebreaker}\n\n"
-            f"We help {niche_label.lower()} teams evaluate {offer_name} quickly with zero upfront risk.\n\n"
+            f"Hi {fn} — this is my final note so I don't crowd your inbox.\n\n"
+            f"If {offer_name} becomes a priority for {comp} later this quarter, the link stays open below.\n\n"
             f"{cta_line}\n\n"
-            "Worth a quick look this week? Reply 'no' anytime and I will remove you immediately."
+            "Wishing your team a strong month ahead."
         )
         return subj, body
 
@@ -2744,7 +3407,7 @@ class GroqAutonomousAgent:
             "Always inspect the live portfolio first with get_portfolio_snapshot before recommending or making changes. "
             "For Personalization at Scale, before sending any email, ALWAYS enforce the 3-step sequence in order: "
             "1) infer_lead_context (read the email string like a human to infer first_name, company_name, business_niche), "
-            "2) check_relevance (verify business_niche AND optional source_url website domain align with offer_niche, skipping mismatches like Roofing vs Plumbing or Fitness vs tennis-pro-shop.com), "
+            "2) check_relevance (pass business_niche, offer_niche, and optional source_url for Website Niche Analysis comparing the source URL's likely content with the campaign's offer niche, skipping mismatches like Roofing vs Plumbing or Fitness vs tennis-pro-shop.com), "
             "3) write_icebreaker (craft a hyper-personalized first sentence referencing the inferred company and niche). "
             "When asked to run or test personalization on an email and offer niche (with or without a source_url), call run_personalization_pipeline directly. "
             "Calling generate_and_dispatch_wave executes this 3-step pipeline automatically under PolicyEngine guardrails "
@@ -3095,6 +3758,28 @@ async def promote_ab_winner_route(
 # ---------------------------------------------------------------------------
 # S2S Postback & Click Tracking Endpoints
 # ---------------------------------------------------------------------------
+@app.get("/api/open/{click_id}")
+async def track_open_pixel(click_id: str):
+    events = await pb.list_records(
+        "click_events",
+        filter_expr=f'click_id = "{pb_escape(click_id)}"',
+        per_page=1,
+    )
+    if events:
+        ev = events[0]
+        now_ts = iso_now()
+        patch = {
+            "opened_at": ev.get("opened_at") or now_ts,
+            "open_count": int(ev.get("open_count") or 0) + 1,
+        }
+        await pb.update_record("click_events", ev["id"], patch)
+    return Response(
+        content=_TRANSPARENT_GIF_BYTES,
+        media_type="image/gif",
+        headers={"Cache-Control": "no-store, max-age=0"},
+    )
+
+
 @app.get("/api/click/{click_id}")
 async def track_click_redirect(click_id: str):
     events = await pb.list_records(
@@ -3104,7 +3789,18 @@ async def track_click_redirect(click_id: str):
     )
     if not events:
         raise HTTPException(status_code=404, detail="Tracking link expired or invalid")
-    dest = str(events[0].get("destination_url") or "")
+    ev = events[0]
+    now_ts = iso_now()
+    await pb.update_record(
+        "click_events",
+        ev["id"],
+        {
+            "opened_at": ev.get("opened_at") or now_ts,
+            "clicked_at": ev.get("clicked_at") or now_ts,
+            "click_count": int(ev.get("click_count") or 0) + 1,
+        },
+    )
+    dest = str(ev.get("destination_url") or "")
     if not dest:
         raise HTTPException(status_code=400, detail="Offer tracking URL not configured")
     return RedirectResponse(url=append_tracking_params(dest, click_id), status_code=302)
@@ -3382,6 +4078,95 @@ async def get_context_analytics_route() -> dict[str, Any]:
         "verifiedRevenueUsd": state["verifiedRevenueUsd"],
         "suppressionCount": state["suppressionCount"],
     }
+
+
+@app.get("/api/analytics/maturity")
+async def get_engagement_maturity_route(
+    campaign_id: str = Query(default=""),
+) -> dict[str, Any]:
+    await pb.ensure_schema_extensions()
+    clean_cid = campaign_id.strip()
+    filter_expr = f'campaign_id = "{pb_escape(clean_cid)}"' if clean_cid else ""
+    events = await pb.list_all_records(
+        "click_events", filter_expr=filter_expr, sort="-created"
+    )
+    return compute_engagement_maturity(events, campaign_id=clean_cid)
+
+
+# ---------------------------------------------------------------------------
+# Multi-Sender Rotation Pools CRUD Endpoints
+# ---------------------------------------------------------------------------
+@app.get("/api/rotation-pools")
+async def list_rotation_pools_route() -> list[dict[str, Any]]:
+    await pb.ensure_schema_extensions()
+    items = await pb.list_records("rotation_pools", sort="-created", per_page=100)
+    return [_serialize_rotation_pool(item) for item in items]
+
+
+@app.post("/api/rotation-pools")
+async def create_rotation_pool_route(request: Request) -> dict[str, Any]:
+    await pb.ensure_schema_extensions()
+    body = await request.json()
+    strategy = str(body.get("strategy") or "round_robin").strip()
+    if strategy not in ("round_robin", "domain_balanced", "least_used"):
+        strategy = "round_robin"
+    sender_ids = (
+        [str(s) for s in body.get("sender_ids") if str(s).strip()]
+        if isinstance(body.get("sender_ids"), list)
+        else []
+    )
+    payload = {
+        "name": str(body.get("name") or "Untitled Pool").strip() or "Untitled Pool",
+        "strategy": strategy,
+        "sender_ids": sender_ids,
+        "active": body.get("active") is not False,
+        "last_sender_index": int(body.get("last_sender_index") if body.get("last_sender_index") is not None else -1),
+        "total_sent": max(0, int(body.get("total_sent") or 0)),
+    }
+    created = await pb.create_record("rotation_pools", payload)
+    if not created:
+        raise HTTPException(
+            status_code=400, detail="Failed to create rotation pool in PocketBase"
+        )
+    return _serialize_rotation_pool(created)
+
+
+@app.put("/api/rotation-pools/{pool_id}")
+@app.patch("/api/rotation-pools/{pool_id}")
+async def update_rotation_pool_route(pool_id: str, request: Request) -> dict[str, Any]:
+    await pb.ensure_schema_extensions()
+    current = await pb.get_record("rotation_pools", pool_id)
+    if not current:
+        raise HTTPException(status_code=404, detail="Rotation pool not found")
+    body = await request.json()
+    patch: dict[str, Any] = {}
+    if "name" in body and str(body.get("name") or "").strip():
+        patch["name"] = str(body.get("name")).strip()
+    if "strategy" in body and body.get("strategy") in (
+        "round_robin",
+        "domain_balanced",
+        "least_used",
+    ):
+        patch["strategy"] = body["strategy"]
+    if "sender_ids" in body and isinstance(body.get("sender_ids"), list):
+        patch["sender_ids"] = [str(s) for s in body["sender_ids"] if str(s).strip()]
+    if "active" in body:
+        patch["active"] = bool(body["active"])
+    if "last_sender_index" in body and body.get("last_sender_index") is not None:
+        patch["last_sender_index"] = int(body["last_sender_index"])
+    if "total_sent" in body and body.get("total_sent") is not None:
+        patch["total_sent"] = max(0, int(body["total_sent"]))
+
+    updated = await pb.update_record("rotation_pools", pool_id, patch) if patch else current
+    return _serialize_rotation_pool(updated or {**current, **patch})
+
+
+@app.delete("/api/rotation-pools/{pool_id}")
+async def delete_rotation_pool_route(pool_id: str) -> dict[str, Any]:
+    ok = await pb.delete_record("rotation_pools", pool_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Rotation pool not found")
+    return {"ok": True, "deleted": True, "id": pool_id}
 
 
 # ---------------------------------------------------------------------------
@@ -3672,7 +4457,240 @@ async def merge_uploaded_lead_lists(request: Request) -> dict[str, Any]:
 
 @app.get("/api/leads")
 async def list_leads_route() -> list[dict[str, Any]]:
-    return await pb.list_all_records("leads", sort="-created")
+    leads = await pb.list_all_records("leads", sort="-created")
+    suppressions = await pb.list_all_records("global_suppressions")
+    suppressed_emails = {
+        str(s.get("email") or "").strip().lower()
+        for s in suppressions
+        if s.get("email")
+    }
+    enriched: list[dict[str, Any]] = []
+    for rec in leads:
+        addr = str(rec.get("email") or "").strip().lower()
+        raw_status = str(rec.get("sequence_status") or "new").strip().lower()
+        is_paused = bool(rec.get("sequence_paused"))
+        is_suppressed = addr in suppressed_emails
+        is_skipped = (
+            is_paused
+            or is_suppressed
+            or raw_status in ("skipped", "paused", "suppressed", "bounced", "replied_not_interested", "replied_bounce")
+        )
+        enriched.append(
+            {
+                **rec,
+                "status": "skipped" if is_skipped else "active",
+                "sequence_status": "suppressed" if is_suppressed and raw_status not in ("skipped", "bounced") else (rec.get("sequence_status") or "new"),
+            }
+        )
+    return enriched
+
+
+@app.patch("/api/leads/{lead_id}")
+async def update_lead_status_route(lead_id: str, request: Request) -> dict[str, Any]:
+    body = await request.json()
+    current = await pb.get_record("leads", lead_id)
+    if not current:
+        raise HTTPException(status_code=404, detail="Lead not found")
+
+    patch: dict[str, Any] = {}
+    if "status" in body:
+        desired = str(body.get("status") or "").strip().lower()
+        if desired == "skipped":
+            patch["sequence_status"] = "skipped"
+            patch["sequence_paused"] = True
+        elif desired == "active":
+            patch["sequence_status"] = "new"
+            patch["sequence_paused"] = False
+    if "sequence_status" in body:
+        patch["sequence_status"] = str(body.get("sequence_status") or "new").strip()
+    if "sequence_paused" in body:
+        patch["sequence_paused"] = bool(body.get("sequence_paused"))
+    if "niche" in body:
+        patch["niche"] = str(body.get("niche") or "").strip()
+    if "buyer_stage" in body:
+        bs = str(body.get("buyer_stage") or "").strip().title()
+        if bs in ("Awareness", "Comparison", "Decision"):
+            patch["buyer_stage"] = bs
+    if "max_sequence_steps" in body and body.get("max_sequence_steps") is not None:
+        patch["max_sequence_steps"] = _clamp_sequence_steps(body["max_sequence_steps"])
+
+    if not patch:
+        return current
+    updated = await pb.update_record("leads", lead_id, patch)
+    rec = updated or {**current, **patch}
+    raw_status = str(rec.get("sequence_status") or "new").strip().lower()
+    is_skipped = bool(rec.get("sequence_paused")) or raw_status in (
+        "skipped",
+        "paused",
+        "suppressed",
+        "bounced",
+        "replied_not_interested",
+        "replied_bounce",
+    )
+    return {**rec, "status": "skipped" if is_skipped else "active"}
+
+
+@app.post("/api/leads/classify")
+async def batch_classify_leads_route(request: Request) -> dict[str, Any]:
+    await pb.ensure_schema_extensions()
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            body = {}
+    except Exception:
+        body = {}
+
+    offer_niche = str(body.get("offer_niche") or "").strip()
+    offer_name = str(body.get("offer_name") or "").strip()
+    limit = min(250, max(1, int(body.get("limit") or 100)))
+    only_pending = bool(body.get("only_pending", False))
+
+    if not offer_niche:
+        camps = await pb.list_records("campaigns", sort="-created", per_page=10)
+        running_camp = next(
+            (c for c in camps if c.get("status") in ("running", "warming")),
+            camps[0] if camps else None,
+        )
+        if running_camp:
+            offer_niche = str(running_camp.get("niche") or "").strip()
+            offer_name = offer_name or str(running_camp.get("offer_name") or "").strip()
+        if not offer_niche:
+            offers = await pb.list_records("offers", sort="-created", per_page=5)
+            if offers:
+                offer_niche = str(offers[0].get("niche") or "").strip()
+                offer_name = offer_name or str(offers[0].get("name") or "").strip()
+        offer_niche = offer_niche or "General"
+
+    leads = await pb.list_all_records("leads", sort="-created")
+    suppressions = await pb.list_all_records("global_suppressions")
+    suppressed_emails = {
+        str(s.get("email") or "").strip().lower()
+        for s in suppressions
+        if s.get("email")
+    }
+    goal = await ensure_goal_record()
+
+    scanned = 0
+    active_count = 0
+    skipped_count = 0
+    updated_ids: list[str] = []
+
+    for lead in leads:
+        if scanned >= limit:
+            break
+        lead_id = str(lead.get("id") or "")
+        addr = str(lead.get("email") or "").strip().lower()
+        if not lead_id or not addr or "@" not in addr:
+            continue
+
+        raw_status = str(lead.get("sequence_status") or "new").strip().lower()
+        if addr in suppressed_emails or raw_status in (
+            "suppressed",
+            "bounced",
+            "replied_not_interested",
+            "replied_bounce",
+            "completed",
+        ):
+            continue
+        if only_pending and str(lead.get("niche") or "").strip() and str(lead.get("buyer_stage") or "").strip():
+            continue
+
+        scanned += 1
+        ctx = await agent.execute_tool(
+            "infer_lead_context",
+            {
+                "email": addr,
+                "first_name": str(lead.get("first_name") or ""),
+                "company_name": str(lead.get("company") or ""),
+                "business_niche": str(lead.get("niche") or ""),
+                "_quiet": True,
+            },
+            goal,
+        )
+        inferred_first = str(ctx.get("first_name") or "").strip()
+        inferred_company = str(ctx.get("company_name") or "").strip()
+        inferred_niche = str(ctx.get("business_niche") or "").strip()
+        lead_source_url = str(
+            lead.get("source_url")
+            or lead.get("website")
+            or lead.get("scraped_from")
+            or lead.get("url")
+            or lead.get("domain")
+            or ""
+        ).strip()
+
+        buyer_stage, _ = _infer_buyer_stage(
+            {
+                **lead,
+                "company": inferred_company or lead.get("company"),
+                "niche": inferred_niche or lead.get("niche"),
+            },
+            offer_niche=offer_niche,
+            offer_name=offer_name,
+        )
+
+        rel = await agent._llm_check_relevance(
+            business_niche=inferred_niche,
+            offer_niche=offer_niche,
+            offer_name=offer_name,
+            company_name=inferred_company,
+            lead_email=addr,
+            source_url=lead_source_url,
+        )
+        is_relevant = bool(rel.get("relevant")) and rel.get("action") != "skip"
+
+        patch: dict[str, Any] = {
+            "buyer_stage": buyer_stage,
+        }
+        if inferred_first and not str(lead.get("first_name") or "").strip():
+            patch["first_name"] = inferred_first
+        if inferred_company and not str(lead.get("company") or "").strip():
+            patch["company"] = inferred_company
+        if inferred_niche and not str(lead.get("niche") or "").strip():
+            patch["niche"] = inferred_niche
+
+        if is_relevant:
+            active_count += 1
+            if raw_status in ("new", "skipped", "paused"):
+                patch["sequence_status"] = "new"
+                patch["sequence_paused"] = False
+        else:
+            skipped_count += 1
+            patch["sequence_status"] = "skipped"
+            patch["sequence_paused"] = True
+
+        await pb.update_record("leads", lead_id, patch)
+        updated_ids.append(lead_id)
+
+    await log_decision(
+        campaign_id="",
+        campaign_name=offer_name or offer_niche or "Lead Pre-Classification",
+        category="personalization",
+        tool_name="leads_batch_classify",
+        policy_status="allowed",
+        policy_note=f"Pre-classified leads against offer niche '{offer_niche}' with Website Niche Analysis & Buyer Stage",
+        what=f"Scanned {scanned} leads before dispatch ({offer_niche})",
+        why="Separated active niche-fit prospects from low-relevance or mismatched source URLs before outreach",
+        result=f"{active_count} active · {skipped_count} skipped",
+        duration_ms=120,
+        raw_payload={
+            "scanned": scanned,
+            "active": active_count,
+            "skipped": skipped_count,
+            "offer_niche": offer_niche,
+        },
+    )
+
+    refreshed = await list_leads_route()
+    return {
+        "ok": True,
+        "offer_niche": offer_niche,
+        "scanned": scanned,
+        "active": active_count,
+        "skipped": skipped_count,
+        "updated_ids": updated_ids,
+        "leads": refreshed,
+    }
 
 
 _BROKEN_CORRUPTION_FRAGMENTS = {
