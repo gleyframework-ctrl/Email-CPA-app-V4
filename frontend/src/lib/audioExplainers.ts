@@ -523,6 +523,7 @@ const MUTE_KEY = "ie_section_audio_muted_v1";
 const LANG_KEY = "ie_guide_lang_v1";
 
 let customMetaCache: Partial<Record<SectionAudioId, CustomAudioMeta>> = {};
+let prefsLoaded = false;
 let dbLoaded = false;
 
 let activeSectionId: SectionAudioId | null = null;
@@ -536,29 +537,47 @@ let activeObjectUrl: string | null = null;
 let progressTimer: number | null = null;
 let playGeneration = 0;
 
+export const INITIAL_AUDIO_PLAYBACK_SNAPSHOT: AudioPlaybackSnapshot = {
+  activeSectionId: null,
+  playing: false,
+  muted: false,
+  language: "en",
+  elapsedSec: 0,
+  durationSec: 0,
+  sourceLabel: "Voice Guide",
+  customMetaMap: {},
+};
+
 const listeners = new Set<() => void>();
 
-function loadInitialPrefs() {
-  if (typeof window === "undefined") return;
+export function hydrateAudioExplainerPrefs(): boolean {
+  if (prefsLoaded || typeof window === "undefined") return false;
+  prefsLoaded = true;
+  let changed = false;
   try {
-    muted = window.localStorage.getItem(MUTE_KEY) === "1";
+    const nextMuted = window.localStorage.getItem(MUTE_KEY) === "1";
+    if (nextMuted !== muted) {
+      muted = nextMuted;
+      changed = true;
+    }
     const storedLang = window.localStorage.getItem(LANG_KEY);
-    if (storedLang === "ar" || storedLang === "en") {
+    if ((storedLang === "ar" || storedLang === "en") && storedLang !== language) {
       language = storedLang;
+      changed = true;
     }
     const rawMeta = window.localStorage.getItem(META_CACHE_KEY);
     if (rawMeta) {
       const parsed = JSON.parse(rawMeta) as Partial<Record<SectionAudioId, CustomAudioMeta>>;
-      if (parsed && typeof parsed === "object") {
+      if (parsed && typeof parsed === "object" && Object.keys(parsed).length > 0) {
         customMetaCache = parsed;
+        changed = true;
       }
     }
   } catch {
     // ignore localStorage read issues
   }
+  return changed;
 }
-
-loadInitialPrefs();
 
 function persistMetaCache() {
   if (typeof window === "undefined") return;
@@ -646,7 +665,11 @@ async function readRecordFromDb(sectionId: SectionAudioId): Promise<StoredAudioR
 }
 
 export async function hydrateAudioExplainerCatalog(): Promise<void> {
-  if (dbLoaded || typeof window === "undefined") return;
+  if (typeof window === "undefined") return;
+  if (hydrateAudioExplainerPrefs()) {
+    notify();
+  }
+  if (dbLoaded) return;
   dbLoaded = true;
   try {
     const db = await openAudioDb();

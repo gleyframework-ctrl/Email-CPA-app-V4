@@ -125,11 +125,11 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
 
 function RootShell({ children }: { children: ReactNode }) {
   return (
-    <html lang="en" className="dark theme-transition">
+    <html lang="en" className="dark theme-transition" suppressHydrationWarning>
       <head>
         <HeadContent />
       </head>
-      <body className="theme-transition">
+      <body className="theme-transition" suppressHydrationWarning>
         {children}
         <Scripts />
       </body>

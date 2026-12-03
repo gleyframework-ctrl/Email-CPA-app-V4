@@ -1,6 +1,9 @@
 import asyncio
+import base64
+import csv
 import email as email_stdlib
 import imaplib
+import io
 import json
 import logging
 import math
@@ -18,7 +21,7 @@ import aiosmtplib
 import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from groq import AsyncGroq
@@ -196,6 +199,46 @@ class PocketBaseClient:
             return []
         data = resp.json()
         return data.get("items", []) or []
+
+    async def list_all_records(
+        self,
+        collection: str,
+        *,
+        filter_expr: str = "",
+        sort: str = "-created",
+        per_page: int = 500,
+    ) -> list[dict[str, Any]]:
+        all_items: list[dict[str, Any]] = []
+        page = 1
+        while page <= 100:
+            params: dict[str, Any] = {"page": page, "perPage": per_page}
+            if filter_expr:
+                params["filter"] = filter_expr
+            if sort:
+                params["sort"] = sort
+
+            resp = await self._request(
+                "GET", f"/api/collections/{collection}/records", params=params
+            )
+            if resp.status_code == 400 and sort == "-created":
+                params.pop("sort", None)
+                sort = ""
+                resp = await self._request(
+                    "GET", f"/api/collections/{collection}/records", params=params
+                )
+            if resp.status_code >= 400:
+                logger.warning(
+                    "PB list_all_records(%s) -> %s: %s", collection, resp.status_code, resp.text
+                )
+                break
+            data = resp.json()
+            items = data.get("items", []) or []
+            all_items.extend(items)
+            total_pages = int(data.get("totalPages") or 1)
+            if page >= total_pages or not items:
+                break
+            page += 1
+        return all_items
 
     async def get_record(self, collection: str, record_id: str) -> Optional[dict[str, Any]]:
         resp = await self._request(
@@ -1029,7 +1072,86 @@ async def send_smtp_email(
 
 
 # ---------------------------------------------------------------------------
-# Groq Autonomous Agent (Tool-Calling Loop)
+# Offline Fallback Helpers (pure string logic, zero regex — used only if
+# GROQ_API_KEY is missing or an LLM request fails)
+# ---------------------------------------------------------------------------
+def _fallback_parse_email_local_part(email_addr: str) -> dict[str, str]:
+    cleaned = str(email_addr or "").strip().lower()
+    if "@" not in cleaned:
+        return {"first_name": "", "company_name": "", "business_niche": ""}
+
+    local = cleaned.split("@", 1)[0]
+    for sep in (".", "_", "-"):
+        local = local.replace(sep, " ")
+    tokens = [tok.rstrip("0123456789") for tok in local.split() if tok.rstrip("0123456789")]
+    if not tokens:
+        return {"first_name": "", "company_name": "", "business_niche": ""}
+
+    generic_prefixes = {
+        "info", "sales", "support", "admin", "contact", "hello", "hi",
+        "office", "team", "mail", "email", "help", "billing", "noreply",
+    }
+    meaningful = [t for t in tokens if t not in generic_prefixes] or tokens
+    first_name = meaningful[0].title() if len(meaningful) >= 2 and meaningful[0].isalpha() else ""
+    company_name = " ".join(meaningful).title()
+    return {
+        "first_name": first_name,
+        "company_name": company_name,
+        "business_niche": "",
+    }
+
+
+def _fallback_check_relevance(
+    business_niche: str, offer_niche: str, offer_name: str
+) -> dict[str, Any]:
+    bn = str(business_niche or "").strip().lower()
+    on = str(offer_niche or "").strip().lower()
+    of_name = str(offer_name or "").strip().lower()
+
+    if not on or on in ("general", "b2b", "business", "all", "other"):
+        return {
+            "action": "send",
+            "relevant": True,
+            "relevance_score": 70,
+            "reason": f"Broad offer '{offer_name or offer_niche}' accepts lead niche '{business_niche or 'Unknown'}'",
+        }
+
+    if not bn:
+        return {
+            "action": "skip",
+            "relevant": False,
+            "relevance_score": 25,
+            "reason": f"No identifiable business niche to match target offer niche '{offer_niche}'",
+        }
+
+    if bn in on or on in bn or bn in of_name:
+        return {
+            "action": "send",
+            "relevant": True,
+            "relevance_score": 92,
+            "reason": f"Lead niche '{business_niche}' matches campaign offer niche '{offer_niche}'",
+        }
+
+    bn_words = {w for w in bn.replace("&", " ").split() if len(w) >= 3}
+    target_words = {w for w in f"{on} {of_name}".replace("&", " ").split() if len(w) >= 3}
+    if bn_words & target_words:
+        return {
+            "action": "send",
+            "relevant": True,
+            "relevance_score": 85,
+            "reason": f"Lead niche '{business_niche}' overlaps with '{offer_niche}'",
+        }
+
+    return {
+        "action": "skip",
+        "relevant": False,
+        "relevance_score": 15,
+        "reason": f"Mismatch: sending '{offer_niche}' offer to '{business_niche}' lead",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Groq Autonomous Agent (Tool-Calling Loop + Personalization at Scale)
 # ---------------------------------------------------------------------------
 AGENT_TOOLS = [
     {
@@ -1084,8 +1206,90 @@ AGENT_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "infer_lead_context",
+            "description": (
+                "Use LLM reasoning to read a raw email address like 'mikeschultzpaintings@gmail.com' or "
+                "'jmbathtubrefinishing@gmail.com' like a human and dynamically infer first_name, company_name, and business_niche."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "email": {
+                        "type": "string",
+                        "description": "The lead's email address to analyze.",
+                    },
+                    "first_name": {
+                        "type": "string",
+                        "description": "Optional existing first name if known.",
+                    },
+                    "company_name": {
+                        "type": "string",
+                        "description": "Optional existing company name if known.",
+                    },
+                    "business_niche": {
+                        "type": "string",
+                        "description": "Optional existing business niche if known.",
+                    },
+                },
+                "required": ["email"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_relevance",
+            "description": (
+                "Compare a lead's inferred business_niche against the campaign's offer_niche using LLM reasoning. "
+                "Flags mismatches (e.g., Roofing offer vs Plumbing lead) as action='skip' and logs the reason."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "business_niche": {"type": "string"},
+                    "offer_niche": {"type": "string"},
+                    "offer_name": {"type": "string"},
+                    "company_name": {"type": "string"},
+                    "lead_email": {"type": "string"},
+                    "campaign_id": {"type": "string"},
+                },
+                "required": ["business_niche", "offer_niche"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_icebreaker",
+            "description": (
+                "Write a hyper-personalized, friendly opening sentence referencing the lead's inferred first_name, "
+                "company_name, and business_niche before sending an email."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "first_name": {"type": "string"},
+                    "company_name": {"type": "string"},
+                    "business_niche": {"type": "string"},
+                    "offer_name": {"type": "string"},
+                    "offer_niche": {"type": "string"},
+                    "ab_hook": {"type": "string"},
+                    "lead_email": {"type": "string"},
+                    "campaign_id": {"type": "string"},
+                },
+                "required": ["company_name", "business_niche"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "generate_and_dispatch_wave",
-            "description": "Write personalized CPA emails via Groq and send via SMTP for eligible leads (obeys Global Suppression, 14-day cooldown, and warm-up cap).",
+            "description": (
+                "Dispatch personalized CPA emails for a campaign. Automatically executes the 3-step AI pipeline per eligible lead: "
+                "1) infer_lead_context -> 2) check_relevance -> 3) write_icebreaker, while strictly enforcing Global Suppression, "
+                "14-day cross-offer cooldown, bounce thresholds, and warm-up caps."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1117,6 +1321,240 @@ AGENT_TOOLS = [
 
 
 class GroqAutonomousAgent:
+    async def _llm_infer_lead_context(
+        self,
+        email_addr: str,
+        existing_first: str = "",
+        existing_company: str = "",
+        existing_niche: str = "",
+    ) -> dict[str, Any]:
+        cleaned = str(email_addr or "").strip().lower()
+        first_out = str(existing_first or "").strip()
+        company_out = str(existing_company or "").strip()
+        niche_out = str(existing_niche or "").strip()
+        reasoning = "Used provided lead metadata"
+        confidence = "high"
+
+        needs_inference = not (first_out and company_out and niche_out)
+        if needs_inference and GROQ_API_KEY and "@" in cleaned:
+            try:
+                client = AsyncGroq(api_key=GROQ_API_KEY)
+                resp = await client.chat.completions.create(
+                    model=GROQ_MODEL,
+                    temperature=0.1,
+                    response_format={"type": "json_object"},
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are a human-level B2B lead intelligence analyst. "
+                                "Read the email address string naturally like a human—without brittle rules—to infer: "
+                                "1) first_name (if a person's first name or initials appear, e.g., 'mikeschultzpaintings@gmail.com' -> 'Mike'; if none/generic like info@, return ''), "
+                                "2) company_name (cleanly formatted business name, e.g., 'mikeschultzpaintings@gmail.com' -> 'Mike Schultz Paintings', 'jmbathtubrefinishing@gmail.com' -> 'JM Bathtub Refinishing'), "
+                                "3) business_niche (concise trade/industry label, e.g., 'Residential & Commercial Painting', 'Bathtub Refinishing', 'Plumbing', 'Roofing', 'Home Remodeling'; return '' if completely unidentifiable like random letters or personal gmail with no business clues). "
+                                "Return strict JSON: "
+                                '{"first_name": "...", "company_name": "...", "business_niche": "...", "confidence": "high|medium|low", "reasoning": "brief explanation"}.'
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Email address: {cleaned}\n"
+                                f"Existing first_name (keep if non-empty): {first_out}\n"
+                                f"Existing company_name (keep if non-empty): {company_out}\n"
+                                f"Existing business_niche (keep if non-empty): {niche_out}"
+                            ),
+                        },
+                    ],
+                )
+                parsed = json.loads(resp.choices[0].message.content or "{}")
+                if not first_out:
+                    first_out = str(parsed.get("first_name") or "").strip()
+                if not company_out:
+                    company_out = str(parsed.get("company_name") or "").strip()
+                if not niche_out:
+                    niche_out = str(parsed.get("business_niche") or "").strip()
+                confidence = str(parsed.get("confidence") or "medium").strip().lower()
+                reasoning = str(parsed.get("reasoning") or "Inferred via Groq LLM reasoning").strip()
+                return {
+                    "email": cleaned,
+                    "first_name": first_out,
+                    "company_name": company_out,
+                    "business_niche": niche_out,
+                    "confidence": confidence,
+                    "reasoning": reasoning,
+                }
+            except Exception as exc:
+                logger.warning("Groq infer_lead_context fallback for %s: %s", cleaned, exc)
+
+        if needs_inference:
+            fb = _fallback_parse_email_local_part(cleaned)
+            first_out = first_out or fb["first_name"]
+            company_out = company_out or fb["company_name"]
+            niche_out = niche_out or fb["business_niche"]
+            confidence = "low" if not GROQ_API_KEY else "medium"
+            reasoning = (
+                "Fallback local-part parsing (configure GROQ_API_KEY for full AI context inference)"
+                if not GROQ_API_KEY
+                else "Fallback after transient Groq API error"
+            )
+
+        return {
+            "email": cleaned,
+            "first_name": first_out,
+            "company_name": company_out,
+            "business_niche": niche_out,
+            "confidence": confidence,
+            "reasoning": reasoning,
+        }
+
+    async def _llm_check_relevance(
+        self,
+        *,
+        business_niche: str,
+        offer_niche: str,
+        offer_name: str = "",
+        company_name: str = "",
+        lead_email: str = "",
+    ) -> dict[str, Any]:
+        bn = str(business_niche or "").strip()
+        on = str(offer_niche or "").strip()
+        of_name = str(offer_name or "").strip()
+
+        if GROQ_API_KEY:
+            try:
+                client = AsyncGroq(api_key=GROQ_API_KEY)
+                resp = await client.chat.completions.create(
+                    model=GROQ_MODEL,
+                    temperature=0.1,
+                    response_format={"type": "json_object"},
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are a strict B2B CPA campaign relevance filter protecting domain reputation. "
+                                "Compare the lead's inferred business_niche (and company_name/email) against the campaign's offer_niche and offer_name. "
+                                "Set action='send' ONLY if the offer genuinely fits the lead's trade or closely adjacent trade, OR if the campaign offer_niche is explicitly broad/general B2B. "
+                                "Set action='skip' whenever they do not align (for example: sending a 'Roofing' offer to a 'Plumbing' lead, or sending a home-services offer to an unrelated/unknown inbox). "
+                                "Return strict JSON: "
+                                '{"action": "send"|"skip", "relevant": true|false, "relevance_score": 0-100, "reason": "clear 1-sentence reason"}.'
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Lead Email: {lead_email}\n"
+                                f"Lead Company: {company_name or 'Unknown'}\n"
+                                f"Lead Business Niche: {bn or 'Unknown'}\n"
+                                f"Campaign Offer Name: {of_name or 'Partner Offer'}\n"
+                                f"Campaign Offer Niche: {on or 'General'}"
+                            ),
+                        },
+                    ],
+                )
+                parsed = json.loads(resp.choices[0].message.content or "{}")
+                action_raw = str(parsed.get("action") or "").strip().lower()
+                relevant = bool(parsed.get("relevant")) if "relevant" in parsed else (action_raw == "send")
+                action = "send" if (action_raw == "send" or (action_raw != "skip" and relevant)) else "skip"
+                relevant = action == "send"
+                try:
+                    score = max(0, min(100, int(parsed.get("relevance_score") or (88 if relevant else 15))))
+                except Exception:
+                    score = 88 if relevant else 15
+                reason = str(
+                    parsed.get("reason")
+                    or (
+                        f"Matched '{bn}' with '{on or of_name}'"
+                        if relevant
+                        else f"Skipped: '{bn or 'Unknown'}' does not match '{on or of_name}'"
+                    )
+                ).strip()
+                return {
+                    "action": action,
+                    "relevant": relevant,
+                    "relevance_score": score,
+                    "reason": reason,
+                    "business_niche": bn,
+                    "offer_niche": on,
+                }
+            except Exception as exc:
+                logger.warning("Groq check_relevance fallback: %s", exc)
+
+        fb = _fallback_check_relevance(bn, on, of_name)
+        fb["business_niche"] = bn
+        fb["offer_niche"] = on
+        return fb
+
+    async def _llm_write_icebreaker(
+        self,
+        *,
+        first_name: str,
+        company_name: str,
+        business_niche: str,
+        offer_name: str = "",
+        offer_niche: str = "",
+        ab_hook: str = "",
+    ) -> dict[str, Any]:
+        fn = str(first_name or "").strip()
+        comp = str(company_name or "").strip()
+        niche = str(business_niche or "").strip() or str(offer_niche or "local services").strip()
+
+        if GROQ_API_KEY:
+            try:
+                client = AsyncGroq(api_key=GROQ_API_KEY)
+                resp = await client.chat.completions.create(
+                    model=GROQ_MODEL,
+                    temperature=0.6,
+                    response_format={"type": "json_object"},
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "You write hyper-personalized, friendly cold-email opening sentences for B2B service businesses. "
+                                "Write ONE specific, warm, natural opening line that starts with the person's first name if provided "
+                                "(e.g., 'Hi Mike — I saw Mike Schultz Paintings is doing great residential work in the area...') "
+                                "and genuinely references their company name and business niche without hype or spam words. "
+                                'Return strict JSON: {"icebreaker": "..."}.'
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                f"First Name: {fn or '(unknown)'}\n"
+                                f"Company Name: {comp or '(their local team)'}\n"
+                                f"Business Niche: {niche}\n"
+                                f"Offer Context: {offer_name} ({offer_niche})\n"
+                                f"A/B Hook: {ab_hook}"
+                            ),
+                        },
+                    ],
+                )
+                parsed = json.loads(resp.choices[0].message.content or "{}")
+                line = str(parsed.get("icebreaker") or "").strip()
+                if line:
+                    return {
+                        "icebreaker": line,
+                        "first_name": fn,
+                        "company_name": comp,
+                        "business_niche": niche,
+                    }
+            except Exception as exc:
+                logger.warning("Groq write_icebreaker fallback: %s", exc)
+
+        greeting = f"Hi {fn} — " if fn else "Hi there — "
+        if comp and niche:
+            line = f"{greeting}I saw {comp} is doing great {niche.lower()} work in the area and wanted to reach out directly."
+        elif comp:
+            line = f"{greeting}I came across {comp} locally and wanted to share a quick idea for your team."
+        else:
+            line = f"{greeting}I noticed your focus on {niche.lower()} projects in the area and wanted to connect."
+        return {
+            "icebreaker": line,
+            "first_name": fn,
+            "company_name": comp,
+            "business_niche": niche,
+        }
+
     async def execute_tool(
         self, tool_name: str, args: dict[str, Any], goal: dict[str, Any]
     ) -> dict[str, Any]:
@@ -1126,12 +1564,13 @@ class GroqAutonomousAgent:
             state = await build_agent_state()
             return {
                 "goal": state["goal"],
-                "suppression_count": state["suppression_count"],
+                "suppression_count": state["suppressionCount"],
                 "verified_revenue_usd": state["verifiedRevenueUsd"],
                 "campaigns": [
                     {
                         "id": c["id"],
                         "offerName": c["offerName"],
+                        "niche": c["niche"],
                         "status": c["status"],
                         "sentToday": c["sentToday"],
                         "todayLimit": c["todayLimit"],
@@ -1311,6 +1750,112 @@ class GroqAutonomousAgent:
             )
             return {"ok": True, "winner": winner}
 
+        if tool_name == "infer_lead_context":
+            email_val = str(args.get("email") or "").strip().lower()
+            if not email_val or "@" not in email_val:
+                return {"ok": False, "error": "Valid email address is required"}
+            inferred = await self._llm_infer_lead_context(
+                email_val,
+                existing_first=str(args.get("first_name") or ""),
+                existing_company=str(args.get("company_name") or ""),
+                existing_niche=str(args.get("business_niche") or ""),
+            )
+            dur = int((time.perf_counter() - started) * 1000)
+            if not args.get("_quiet"):
+                await log_decision(
+                    campaign_id=str(args.get("campaign_id") or ""),
+                    campaign_name="Context Inference",
+                    category="personalization",
+                    tool_name=tool_name,
+                    policy_status="allowed",
+                    policy_note=f"LLM semantic context inference ({inferred.get('confidence', 'medium')})",
+                    what=f"Inferred lead context from {email_val}",
+                    why=inferred.get("reasoning") or "Parsed email local-part naturally",
+                    result=(
+                        f"first_name='{inferred['first_name'] or '—'}' · "
+                        f"company='{inferred['company_name'] or '—'}' · "
+                        f"niche='{inferred['business_niche'] or '—'}'"
+                    ),
+                    duration_ms=dur,
+                    raw_payload=inferred,
+                )
+            return {"ok": True, **inferred}
+
+        if tool_name == "check_relevance":
+            business_niche = str(args.get("business_niche") or "").strip()
+            offer_niche = str(args.get("offer_niche") or "").strip()
+            offer_name = str(args.get("offer_name") or "").strip()
+            company_name = str(args.get("company_name") or "").strip()
+            lead_email = str(args.get("lead_email") or "").strip().lower()
+            cid = str(args.get("campaign_id") or "")
+
+            rel = await self._llm_check_relevance(
+                business_niche=business_niche,
+                offer_niche=offer_niche,
+                offer_name=offer_name,
+                company_name=company_name,
+                lead_email=lead_email,
+            )
+            dur = int((time.perf_counter() - started) * 1000)
+            is_skip = rel["action"] == "skip"
+            await log_decision(
+                campaign_id=cid,
+                campaign_name=offer_name or offer_niche or "Relevance Filter",
+                category="personalization",
+                tool_name=tool_name,
+                policy_status="blocked_by_policy" if is_skip else "allowed",
+                policy_note="AI relevance gate active (niche alignment check)",
+                what=(
+                    f"Skipped {lead_email or company_name or 'lead'} — niche mismatch"
+                    if is_skip
+                    else f"Approved {lead_email or company_name or 'lead'} for {offer_name or offer_niche}"
+                ),
+                why=rel["reason"],
+                result=(
+                    f"skip (score {rel['relevance_score']}/100)"
+                    if is_skip
+                    else f"send (score {rel['relevance_score']}/100)"
+                ),
+                duration_ms=dur,
+                raw_payload=rel,
+            )
+            return {"ok": True, **rel}
+
+        if tool_name == "write_icebreaker":
+            first_name = str(args.get("first_name") or "").strip()
+            company_name = str(args.get("company_name") or "").strip()
+            business_niche = str(args.get("business_niche") or "").strip()
+            offer_name = str(args.get("offer_name") or "").strip()
+            offer_niche = str(args.get("offer_niche") or "").strip()
+            ab_hook = str(args.get("ab_hook") or "").strip()
+            lead_email = str(args.get("lead_email") or "").strip().lower()
+            cid = str(args.get("campaign_id") or "")
+
+            ice = await self._llm_write_icebreaker(
+                first_name=first_name,
+                company_name=company_name,
+                business_niche=business_niche,
+                offer_name=offer_name,
+                offer_niche=offer_niche,
+                ab_hook=ab_hook,
+            )
+            dur = int((time.perf_counter() - started) * 1000)
+            if not args.get("_quiet"):
+                await log_decision(
+                    campaign_id=cid,
+                    campaign_name=offer_name or "Icebreaker Generator",
+                    category="personalization",
+                    tool_name=tool_name,
+                    policy_status="allowed",
+                    policy_note="Hyper-personalized opener crafted",
+                    what=f"Wrote custom icebreaker for {company_name or lead_email or 'lead'}",
+                    why=f"Tailored to inferred niche '{business_niche or offer_niche}'",
+                    result=ice["icebreaker"][:140],
+                    duration_ms=dur,
+                    raw_payload={"lead_email": lead_email, **ice},
+                )
+            return {"ok": True, **ice}
+
         if tool_name == "generate_and_dispatch_wave":
             cid = str(args.get("campaign_id") or "")
             max_leads = min(20, max(1, int(args.get("max_leads") or 5)))
@@ -1333,14 +1878,24 @@ class GroqAutonomousAgent:
             offer_id = str(camp.get("offer_id") or cid)
             offer = await pb.get_record("offers", offer_id) if camp.get("offer_id") else None
             dest_url = str((offer or {}).get("tracking_url") or "")
+            offer_name = str(camp.get("offer_name") or (offer or {}).get("name") or "Partner Offer")
+            offer_niche = str(camp.get("niche") or (offer or {}).get("niche") or "General")
+            ab_hook = str(
+                camp.get("ab_variant_b")
+                if camp.get("ab_winner") == "B"
+                else camp.get("ab_variant_a") or ""
+            )
 
             sent_count = 0
             blocked_count = 0
+            skipped_low_relevance = 0
             blocked_reasons: list[str] = []
 
             for lead in leads:
                 if sent_count >= max_leads:
                     break
+
+                # Deterministic Guardrails FIRST (Global Suppression, 14d cooldown, bounce, warm-up caps)
                 allowed, why_msg = await PolicyEngine.check_lead_eligibility(
                     lead, offer_id, camp, sender, goal, dom_policy
                 )
@@ -1354,19 +1909,76 @@ class GroqAutonomousAgent:
                     blocked_reasons.append("No active SMTP host configured on sender")
                     continue
 
+                lead_email_clean = str(lead.get("email") or "").strip().lower()
+
+                # Pipeline Step 1: Infer Context
+                ctx = await self.execute_tool(
+                    "infer_lead_context",
+                    {
+                        "email": lead_email_clean,
+                        "first_name": str(lead.get("first_name") or ""),
+                        "company_name": str(lead.get("company") or ""),
+                        "business_niche": str(lead.get("niche") or ""),
+                        "campaign_id": cid,
+                        "_quiet": True,
+                    },
+                    goal,
+                )
+                inferred_first = str(ctx.get("first_name") or "")
+                inferred_company = str(ctx.get("company_name") or "")
+                inferred_niche = str(ctx.get("business_niche") or "")
+
+                # Pipeline Step 2: Check Relevance
+                rel = await self.execute_tool(
+                    "check_relevance",
+                    {
+                        "business_niche": inferred_niche,
+                        "offer_niche": offer_niche,
+                        "offer_name": offer_name,
+                        "company_name": inferred_company,
+                        "lead_email": lead_email_clean,
+                        "campaign_id": cid,
+                    },
+                    goal,
+                )
+                if rel.get("action") == "skip" or not rel.get("relevant"):
+                    blocked_count += 1
+                    skipped_low_relevance += 1
+                    blocked_reasons.append(
+                        f"{lead_email_clean}: skip ({rel.get('reason', 'niche mismatch')})"
+                    )
+                    continue
+
+                # Pipeline Step 3: Write Icebreaker
+                ice = await self.execute_tool(
+                    "write_icebreaker",
+                    {
+                        "first_name": inferred_first,
+                        "company_name": inferred_company,
+                        "business_niche": inferred_niche or offer_niche,
+                        "offer_name": offer_name,
+                        "offer_niche": offer_niche,
+                        "ab_hook": ab_hook,
+                        "lead_email": lead_email_clean,
+                        "campaign_id": cid,
+                        "_quiet": True,
+                    },
+                    goal,
+                )
+                icebreaker_line = str(ice.get("icebreaker") or "")
+
                 click_id = uuid.uuid4().hex[:14]
                 tracked_link = (
                     f"{PUBLIC_API_BASE}/api/click/{click_id}" if dest_url else ""
                 )
                 subject, body_text = await self._generate_personalized_email(
-                    lead=lead,
-                    offer_name=str(camp.get("offer_name") or "Partner Offer"),
-                    niche=str(camp.get("niche") or "Business"),
-                    ab_hook=str(
-                        camp.get("ab_variant_b")
-                        if camp.get("ab_winner") == "B"
-                        else camp.get("ab_variant_a") or ""
-                    ),
+                    first_name=inferred_first,
+                    company_name=inferred_company,
+                    business_niche=inferred_niche or offer_niche,
+                    icebreaker=icebreaker_line,
+                    offer_name=offer_name,
+                    offer_niche=offer_niche,
+                    ab_hook=ab_hook,
                     tracked_link=tracked_link,
                 )
 
@@ -1377,7 +1989,7 @@ class GroqAutonomousAgent:
                             "click_id": click_id,
                             "campaign_id": cid,
                             "offer_id": offer_id,
-                            "lead_email": str(lead.get("email") or "").lower(),
+                            "lead_email": lead_email_clean,
                             "destination_url": dest_url,
                             "variant": camp.get("ab_winner") or "A",
                         },
@@ -1411,28 +2023,31 @@ class GroqAutonomousAgent:
                     blocked_reasons.append(f"SMTP error: {send_msg}")
 
             dur = int((time.perf_counter() - started) * 1000)
+            policy_blocked = max(0, blocked_count - skipped_low_relevance)
             await log_decision(
                 campaign_id=cid,
-                campaign_name=str(camp.get("offer_name") or cid),
+                campaign_name=offer_name,
                 category="personalization",
                 tool_name=tool_name,
                 policy_status="allowed" if sent_count > 0 else "blocked_by_policy",
-                policy_note=f"Policy checked {sent_count + blocked_count} leads (14d cooldown & suppression active)",
-                what=f"Personalized & dispatched wave for {camp.get('offer_name')}",
-                why=f"Eligible leads filtered through suppression + 14-day cross-offer cooldown",
-                result=f"{sent_count} sent via SMTP · {blocked_count} skipped/protected",
+                policy_note="Pipeline: infer_lead_context -> check_relevance -> write_icebreaker + PolicyEngine",
+                what=f"Dispatched AI-personalized wave for {offer_name}",
+                why="Executed Infer Context -> Check Relevance -> Write Icebreaker under suppression, cooldown & warm-up guardrails",
+                result=f"{sent_count} sent via SMTP · {skipped_low_relevance} skipped by relevance gate · {policy_blocked} policy-blocked",
                 duration_ms=dur,
                 raw_payload={
                     "sent": sent_count,
                     "blocked": blocked_count,
-                    "reasons": blocked_reasons[:5],
+                    "skipped_low_relevance": skipped_low_relevance,
+                    "reasons": blocked_reasons[:8],
                 },
             )
             return {
                 "ok": True,
                 "sent": sent_count,
                 "blocked": blocked_count,
-                "reasons": blocked_reasons[:5],
+                "skipped_low_relevance": skipped_low_relevance,
+                "reasons": blocked_reasons[:8],
             }
 
         return {"ok": False, "error": f"Unknown tool {tool_name}"}
@@ -1440,14 +2055,18 @@ class GroqAutonomousAgent:
     async def _generate_personalized_email(
         self,
         *,
-        lead: dict[str, Any],
+        first_name: str,
+        company_name: str,
+        business_niche: str,
+        icebreaker: str,
         offer_name: str,
-        niche: str,
+        offer_niche: str,
         ab_hook: str,
         tracked_link: str,
     ) -> tuple[str, str]:
-        first_name = str(lead.get("first_name") or "there").strip()
-        company = str(lead.get("company") or "your team").strip()
+        fn = first_name or "there"
+        comp = company_name or "your team"
+        niche_label = business_niche or offer_niche or "local services"
         cta_line = f"Learn more here: {tracked_link}" if tracked_link else ""
 
         if GROQ_API_KEY:
@@ -1462,30 +2081,32 @@ class GroqAutonomousAgent:
                             "role": "system",
                             "content": (
                                 "You write concise, natural B2B/CPA cold emails under 90 words with zero spam words. "
+                                "Begin with the exact provided hyper-personalized icebreaker sentence, then naturally connect it to the offer and tracking URL. "
                                 'Return JSON: {"subject": "...", "body": "..."}. Include the exact tracking URL if provided.'
                             ),
                         },
                         {
                             "role": "user",
                             "content": (
-                                f"Lead first name: {first_name}\nCompany: {company}\n"
-                                f"Offer: {offer_name} ({niche})\nAngle/Hook: {ab_hook}\nTracking Link: {tracked_link}"
+                                f"Lead first name: {fn}\nCompany: {comp}\nNiche: {niche_label}\n"
+                                f"Required Opening Icebreaker: {icebreaker}\n"
+                                f"Offer: {offer_name} ({offer_niche})\nAngle/Hook: {ab_hook}\nTracking Link: {tracked_link}"
                             ),
                         },
                     ],
                 )
                 parsed = json.loads(resp.choices[0].message.content or "{}")
-                subj = str(parsed.get("subject") or f"Quick idea for {company}").strip()
+                subj = str(parsed.get("subject") or f"Quick idea for {comp}").strip()
                 body = str(parsed.get("body") or "").strip()
                 if body:
                     return subj, body
             except Exception as exc:
                 logger.warning("Groq copy generation fallback: %s", exc)
 
-        subj = f"Quick question for {company}"
+        subj = f"Quick question for {comp}"
         body = (
-            f"Hi {first_name},\n\n"
-            f"I noticed {company} is active in {niche}. We help teams evaluate {offer_name} quickly with zero upfront risk.\n\n"
+            f"{icebreaker}\n\n"
+            f"We help {niche_label.lower()} teams evaluate {offer_name} quickly with zero upfront risk.\n\n"
             f"{cta_line}\n\n"
             "Worth a quick look this week? Reply 'no' anytime and I will remove you immediately."
         )
@@ -1516,8 +2137,13 @@ class GroqAutonomousAgent:
             "You are a senior autonomous CPA email-marketing strategist managing parallel offers. "
             "Goal -> Plan -> Act -> Observe -> Optimize. "
             "Always inspect the live portfolio first with get_portfolio_snapshot before recommending or making changes. "
-            "Promote clear A/B winners, check unread replies, and respect warm-up caps and budgets. "
-            "Respond to the user in 2-4 crisp, reassuring sentences explaining what you checked and did."
+            "For Personalization at Scale, before sending any email, ALWAYS enforce the 3-step sequence in order: "
+            "1) infer_lead_context (read the email string like a human to infer first_name, company_name, business_niche), "
+            "2) check_relevance (verify business_niche matches offer_niche, skipping mismatches like Roofing vs Plumbing), "
+            "3) write_icebreaker (craft a hyper-personalized first sentence referencing the inferred company and niche). "
+            "Calling generate_and_dispatch_wave executes this 3-step pipeline automatically under PolicyEngine guardrails "
+            "(Global Suppression, 14-day cross-offer cooldown, warm-up caps, and <3% bounce limits). "
+            "Promote clear A/B winners, check unread replies, and respond in 2-4 crisp, reassuring sentences explaining what you checked and did."
         )
         task_text = (
             user_prompt
@@ -1530,7 +2156,7 @@ class GroqAutonomousAgent:
         ]
 
         final_reply = "Optimization cycle completed."
-        for _ in range(4):
+        for _ in range(6):
             resp = await client.chat.completions.create(
                 model=GROQ_MODEL,
                 messages=conversation,
@@ -2146,6 +2772,264 @@ async def get_context_analytics_route() -> dict[str, Any]:
         "verifiedRevenueUsd": state["verifiedRevenueUsd"],
         "suppressionCount": state["suppressionCount"],
     }
+
+
+# ---------------------------------------------------------------------------
+# CSV Leads Upload, Merge & PocketBase Leads Listing Endpoints
+# ---------------------------------------------------------------------------
+MAX_CSV_UPLOAD_BYTES = 10 * 1024 * 1024
+UPLOADED_FILES_STORE: dict[str, dict[str, Any]] = {}
+
+
+def _is_valid_email(addr: str) -> bool:
+    cleaned = addr.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return False
+    local, sep, domain = cleaned.partition("@")
+    return bool(sep and local and domain)
+
+
+def _normalize_csv_row(raw_row: dict[Any, Any]) -> dict[str, str]:
+    norm: dict[str, str] = {}
+    for k, v in raw_row.items():
+        if k is None:
+            continue
+        key = str(k).strip().lower().replace(" ", "_").replace("-", "_")
+        norm[key] = str(v).strip() if v is not None else ""
+
+    email_val = (
+        norm.get("email")
+        or norm.get("email_address")
+        or norm.get("e_mail")
+        or ""
+    ).strip().lower()
+    first_name = (
+        norm.get("first_name")
+        or norm.get("firstname")
+        or norm.get("first")
+        or ""
+    ).strip()
+    last_name = (
+        norm.get("last_name")
+        or norm.get("lastname")
+        or norm.get("last")
+        or ""
+    ).strip()
+    company = (
+        norm.get("company")
+        or norm.get("company_name")
+        or norm.get("organization")
+        or ""
+    ).strip()
+    niche = (
+        norm.get("niche")
+        or norm.get("industry")
+        or norm.get("category")
+        or ""
+    ).strip()
+
+    return {
+        "email": email_val,
+        "first_name": first_name,
+        "last_name": last_name,
+        "company": company,
+        "niche": niche,
+    }
+
+
+def _parse_csv_leads_bytes(raw_bytes: bytes) -> tuple[list[dict[str, str]], int]:
+    if len(raw_bytes) > MAX_CSV_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="CSV file exceeds 10 MB limit")
+
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw_bytes.decode("latin-1", errors="ignore")
+
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="Uploaded CSV file is empty")
+
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        raise HTTPException(status_code=400, detail="CSV header row is missing")
+
+    valid_rows: list[dict[str, str]] = []
+    invalid_count = 0
+    for raw_row in reader:
+        lead = _normalize_csv_row(raw_row)
+        if not _is_valid_email(lead["email"]):
+            invalid_count += 1
+            continue
+        valid_rows.append(lead)
+
+    return valid_rows, invalid_count
+
+
+async def _save_leads_to_pocketbase(
+    valid_rows: list[dict[str, str]],
+) -> list[dict[str, Any]]:
+    if not valid_rows:
+        return []
+
+    existing = await pb.list_all_records("leads")
+    existing_by_email = {
+        str(rec.get("email") or "").strip().lower(): rec
+        for rec in existing
+        if rec.get("email")
+    }
+
+    saved: list[dict[str, Any]] = []
+    seen_in_batch: set[str] = set()
+
+    for row in valid_rows:
+        addr = row["email"]
+        if addr in seen_in_batch:
+            continue
+        seen_in_batch.add(addr)
+
+        if addr in existing_by_email:
+            current = existing_by_email[addr]
+            patch: dict[str, Any] = {}
+            for field in ("first_name", "last_name", "company", "niche"):
+                if row[field] and row[field] != current.get(field):
+                    patch[field] = row[field]
+            if patch and current.get("id"):
+                updated = await pb.update_record("leads", current["id"], patch)
+                rec = updated or {**current, **patch}
+            else:
+                rec = current
+            existing_by_email[addr] = rec
+            saved.append(rec)
+        else:
+            payload = {
+                "email": addr,
+                "first_name": row["first_name"],
+                "last_name": row["last_name"],
+                "company": row["company"],
+                "niche": row["niche"],
+                "sequence_paused": False,
+                "sequence_status": "new",
+            }
+            created = await pb.create_record("leads", payload)
+            if not created:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Failed to save lead to PocketBase. Check PocketBase connection and credentials.",
+                )
+            existing_by_email[addr] = created
+            saved.append(created)
+
+    return saved
+
+
+@app.post("/api/upload")
+async def upload_leads_csv(file: UploadFile = File(...)) -> dict[str, Any]:
+    raw_bytes = await file.read()
+    valid_rows, invalid_count = _parse_csv_leads_bytes(raw_bytes)
+    saved_leads = await _save_leads_to_pocketbase(valid_rows)
+
+    file_id = f"file_{uuid.uuid4().hex[:12]}"
+    filename = file.filename or "leads.csv"
+    UPLOADED_FILES_STORE[file_id] = {
+        "file_id": file_id,
+        "filename": filename,
+        "rows": valid_rows,
+    }
+    return {
+        "uploaded": len(saved_leads),
+        "invalid": invalid_count,
+        "leads": saved_leads,
+        "file_id": file_id,
+        "filename": filename,
+        "row_count": len(saved_leads),
+    }
+
+
+@app.post("/api/upload-json")
+async def upload_leads_json(request: Request) -> dict[str, Any]:
+    body = await request.json()
+    filename = str(body.get("filename") or "leads.csv").strip() or "leads.csv"
+    b64_data = str(body.get("data") or "").strip()
+    if not b64_data:
+        raise HTTPException(status_code=400, detail="Missing base64 CSV data")
+
+    try:
+        raw_bytes = base64.b64decode(b64_data, validate=True)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid base64 CSV payload")
+
+    valid_rows, invalid_count = _parse_csv_leads_bytes(raw_bytes)
+    saved_leads = await _save_leads_to_pocketbase(valid_rows)
+
+    file_id = f"file_{uuid.uuid4().hex[:12]}"
+    UPLOADED_FILES_STORE[file_id] = {
+        "file_id": file_id,
+        "filename": filename,
+        "rows": valid_rows,
+    }
+    return {
+        "file_id": file_id,
+        "filename": filename,
+        "row_count": len(valid_rows),
+        "uploaded": len(saved_leads),
+        "invalid": invalid_count,
+        "leads": saved_leads,
+        "status": "stored",
+    }
+
+
+@app.post("/api/merge")
+async def merge_uploaded_lead_lists(request: Request) -> dict[str, Any]:
+    body = await request.json()
+    extracted_id = str(body.get("extracted_file_id") or "").strip()
+    validated_id = str(body.get("validated_file_id") or "").strip()
+
+    extracted = UPLOADED_FILES_STORE.get(extracted_id)
+    validated = UPLOADED_FILES_STORE.get(validated_id)
+    if not extracted or not validated:
+        raise HTTPException(
+            status_code=404,
+            detail="One or both uploaded CSV lists were not found on the server. Please upload again.",
+        )
+
+    validated_map = {r["email"]: r for r in validated["rows"]}
+    matched: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for row in extracted["rows"]:
+        addr = row["email"]
+        if addr in seen:
+            continue
+        if addr in validated_map:
+            seen.add(addr)
+            v_row = validated_map[addr]
+            matched.append(
+                {
+                    "email": addr,
+                    "first_name": row.get("first_name") or v_row.get("first_name", ""),
+                    "last_name": row.get("last_name") or v_row.get("last_name", ""),
+                    "company": row.get("company") or v_row.get("company", ""),
+                    "niche": row.get("niche") or v_row.get("niche", ""),
+                }
+            )
+
+    unmatched = max(0, len(extracted["rows"]) - len(matched))
+    merged_id = f"merged_{uuid.uuid4().hex[:12]}"
+    UPLOADED_FILES_STORE[merged_id] = {
+        "file_id": merged_id,
+        "filename": "merged_final.csv",
+        "rows": matched,
+    }
+    return {
+        "file_id": merged_id,
+        "matched": len(matched),
+        "unmatched": unmatched,
+        "filename": "merged_final.csv",
+    }
+
+
+@app.get("/api/leads")
+async def list_leads_route() -> list[dict[str, Any]]:
+    return await pb.list_all_records("leads", sort="-created")
 
 
 if __name__ == "__main__":

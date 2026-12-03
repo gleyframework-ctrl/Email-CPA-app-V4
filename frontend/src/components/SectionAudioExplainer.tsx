@@ -19,6 +19,8 @@ import {
   formatAudioTime,
   getAudioPlaybackSnapshot,
   getLocalizedSectionCopy,
+  hydrateAudioExplainerPrefs,
+  INITIAL_AUDIO_PLAYBACK_SNAPSHOT,
   pauseSectionAudio,
   playSectionAudio,
   removeSectionAudio,
@@ -46,7 +48,7 @@ export function SectionAudioExplainer({
   defaultShowText = false,
   className,
 }: SectionAudioExplainerProps) {
-  const [snap, setSnap] = useState<AudioPlaybackSnapshot>(() => getAudioPlaybackSnapshot());
+  const [snap, setSnap] = useState<AudioPlaybackSnapshot>(INITIAL_AUDIO_PLAYBACK_SNAPSHOT);
   const [showUploader, setShowUploader] = useState(false);
   const [showTranscript, setShowTranscript] = useState(defaultShowText);
   const [urlInput, setUrlInput] = useState("");
@@ -54,6 +56,7 @@ export function SectionAudioExplainer({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
+    hydrateAudioExplainerPrefs();
     setSnap(getAudioPlaybackSnapshot());
     return subscribeAudioPlayback(() => {
       setSnap(getAudioPlaybackSnapshot());

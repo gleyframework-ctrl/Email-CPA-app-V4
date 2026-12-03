@@ -16,6 +16,8 @@ import {
   formatAudioTime,
   getAudioPlaybackSnapshot,
   getLocalizedSectionCopy,
+  hydrateAudioExplainerPrefs,
+  INITIAL_AUDIO_PLAYBACK_SNAPSHOT,
   pauseSectionAudio,
   playSectionAudio,
   setGuideLanguage,
@@ -45,13 +47,14 @@ export function AppSpotlightTour() {
   } = useSpotlightTour();
 
   const [targetRect, setTargetRect] = useState<RectBox | null>(null);
-  const [audioSnap, setAudioSnap] = useState<AudioPlaybackSnapshot>(() =>
-    getAudioPlaybackSnapshot(),
+  const [audioSnap, setAudioSnap] = useState<AudioPlaybackSnapshot>(
+    INITIAL_AUDIO_PLAYBACK_SNAPSHOT,
   );
 
   const step = steps[stepIndex];
 
   useEffect(() => {
+    hydrateAudioExplainerPrefs();
     setAudioSnap(getAudioPlaybackSnapshot());
     return subscribeAudioPlayback(() => {
       setAudioSnap(getAudioPlaybackSnapshot());

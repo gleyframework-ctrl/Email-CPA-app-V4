@@ -20,6 +20,8 @@ import {
 import { SectionAudioExplainer } from "@/components/SectionAudioExplainer";
 import {
   getAudioPlaybackSnapshot,
+  hydrateAudioExplainerPrefs,
+  INITIAL_AUDIO_PLAYBACK_SNAPSHOT,
   pauseSectionAudio,
   playSectionAudio,
   setGuideLanguage,
@@ -331,9 +333,10 @@ const ANALYST_CHECKS: AnalystCheckItem[] = [
 
 export function OneMinuteGuideSection() {
   const [tab, setTab] = useState<GuideTab>("core");
-  const [snap, setSnap] = useState<AudioPlaybackSnapshot>(() => getAudioPlaybackSnapshot());
+  const [snap, setSnap] = useState<AudioPlaybackSnapshot>(INITIAL_AUDIO_PLAYBACK_SNAPSHOT);
 
   useEffect(() => {
+    hydrateAudioExplainerPrefs();
     setSnap(getAudioPlaybackSnapshot());
     return subscribeAudioPlayback(() => setSnap(getAudioPlaybackSnapshot()));
   }, []);
