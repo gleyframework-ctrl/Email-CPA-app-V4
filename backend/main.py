@@ -1284,6 +1284,45 @@ AGENT_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "run_personalization_pipeline",
+            "description": (
+                "Run the complete 3-step AI Personalization Pipeline for a lead email and target offer_niche: "
+                "1) infer_lead_context(email) -> first_name, company_name, business_niche; "
+                "2) check_relevance(business_niche, offer_niche); "
+                "3) if relevant, write_icebreaker(first_name, company_name, business_niche, offer_niche). "
+                "Returns a clean JSON summary of the inference, relevance score, and icebreaker."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "email": {
+                        "type": "string",
+                        "description": "The lead's email address.",
+                    },
+                    "offer_niche": {
+                        "type": "string",
+                        "description": "The target offer niche (e.g., 'Home Painting', 'Roofing', 'Plumbing').",
+                    },
+                    "offer_name": {
+                        "type": "string",
+                        "description": "Optional offer name for tailored icebreaker context.",
+                    },
+                    "ab_hook": {
+                        "type": "string",
+                        "description": "Optional A/B hook or angle.",
+                    },
+                    "campaign_id": {
+                        "type": "string",
+                        "description": "Optional campaign ID for decision logging.",
+                    },
+                },
+                "required": ["email", "offer_niche"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "generate_and_dispatch_wave",
             "description": (
                 "Dispatch personalized CPA emails for a campaign. Automatically executes the 3-step AI pipeline per eligible lead: "
@@ -1856,6 +1895,101 @@ class GroqAutonomousAgent:
                 )
             return {"ok": True, **ice}
 
+        if tool_name == "run_personalization_pipeline":
+            email_val = str(args.get("email") or "").strip().lower()
+            offer_niche = str(args.get("offer_niche") or "").strip()
+            offer_name = str(args.get("offer_name") or "").strip()
+            ab_hook = str(args.get("ab_hook") or "").strip()
+            cid = str(args.get("campaign_id") or "").strip()
+
+            if not email_val or "@" not in email_val:
+                return {"ok": False, "error": "Valid email address is required"}
+            if not offer_niche:
+                return {"ok": False, "error": "offer_niche is required"}
+
+            suppressed = await PolicyEngine.is_globally_suppressed(email_val)
+
+            # Step 1: Infer Lead Context via LLM
+            inferred = await self._llm_infer_lead_context(email_val)
+            first_name = str(inferred.get("first_name") or "").strip()
+            company_name = str(inferred.get("company_name") or "").strip()
+            business_niche = str(inferred.get("business_niche") or "").strip()
+
+            # Step 2: Check Relevance against offer_niche
+            rel = await self._llm_check_relevance(
+                business_niche=business_niche,
+                offer_niche=offer_niche,
+                offer_name=offer_name,
+                company_name=company_name,
+                lead_email=email_val,
+            )
+
+            # Step 3: If relevant (and not globally suppressed), generate Icebreaker
+            is_relevant = bool(rel.get("relevant")) and rel.get("action") != "skip"
+            icebreaker_text = ""
+            if is_relevant and not suppressed:
+                ice = await self._llm_write_icebreaker(
+                    first_name=first_name,
+                    company_name=company_name,
+                    business_niche=business_niche or offer_niche,
+                    offer_name=offer_name,
+                    offer_niche=offer_niche,
+                    ab_hook=ab_hook,
+                )
+                icebreaker_text = str(ice.get("icebreaker") or "").strip()
+
+            dur = int((time.perf_counter() - started) * 1000)
+            summary = {
+                "ok": True,
+                "email": email_val,
+                "offer_niche": offer_niche,
+                "globally_suppressed": bool(suppressed),
+                "inference": {
+                    "first_name": first_name,
+                    "company_name": company_name,
+                    "business_niche": business_niche,
+                    "confidence": inferred.get("confidence", "medium"),
+                    "reasoning": inferred.get("reasoning", ""),
+                },
+                "relevance": {
+                    "action": rel.get("action", "skip"),
+                    "relevant": is_relevant,
+                    "relevance_score": int(rel.get("relevance_score") or 0),
+                    "reason": rel.get("reason", ""),
+                },
+                "icebreaker": icebreaker_text or None,
+                "status": (
+                    "blocked_by_suppression"
+                    if suppressed
+                    else ("ready" if is_relevant else "skipped_low_relevance")
+                ),
+            }
+
+            await log_decision(
+                campaign_id=cid,
+                campaign_name=offer_name or offer_niche or "Personalization Pipeline",
+                category="personalization",
+                tool_name=tool_name,
+                policy_status=(
+                    "blocked_by_policy" if (suppressed or not is_relevant) else "allowed"
+                ),
+                policy_note="3-step AI pipeline: infer_lead_context -> check_relevance -> write_icebreaker",
+                what=f"Ran personalization pipeline for {email_val} ({offer_niche})",
+                why=rel.get("reason") or "Evaluated lead context and offer fit",
+                result=(
+                    f"Blocked by Global Suppression ({suppressed.get('reason', 'suppressed')})"
+                    if suppressed
+                    else (
+                        f"Score {summary['relevance']['relevance_score']}/100 · {icebreaker_text[:110]}"
+                        if is_relevant
+                        else f"Skipped (score {summary['relevance']['relevance_score']}/100)"
+                    )
+                ),
+                duration_ms=dur,
+                raw_payload=summary,
+            )
+            return summary
+
         if tool_name == "generate_and_dispatch_wave":
             cid = str(args.get("campaign_id") or "")
             max_leads = min(20, max(1, int(args.get("max_leads") or 5)))
@@ -2141,6 +2275,7 @@ class GroqAutonomousAgent:
             "1) infer_lead_context (read the email string like a human to infer first_name, company_name, business_niche), "
             "2) check_relevance (verify business_niche matches offer_niche, skipping mismatches like Roofing vs Plumbing), "
             "3) write_icebreaker (craft a hyper-personalized first sentence referencing the inferred company and niche). "
+            "When asked to run or test personalization on an email and offer niche, call run_personalization_pipeline directly. "
             "Calling generate_and_dispatch_wave executes this 3-step pipeline automatically under PolicyEngine guardrails "
             "(Global Suppression, 14-day cross-offer cooldown, warm-up caps, and <3% bounce limits). "
             "Promote clear A/B winners, check unread replies, and respond in 2-4 crisp, reassuring sentences explaining what you checked and did."
@@ -3030,6 +3165,203 @@ async def merge_uploaded_lead_lists(request: Request) -> dict[str, Any]:
 @app.get("/api/leads")
 async def list_leads_route() -> list[dict[str, Any]]:
     return await pb.list_all_records("leads", sort="-created")
+
+
+_BROKEN_CORRUPTION_FRAGMENTS = {
+    "per", "ish", "ing", "tion", "sion", "ment", "ness", "able", "ible",
+    "less", "ful", "ous", "ive", "ary", "ory", "ize", "ise", "ify",
+    "ers", "ors", "ies", "ings", "ted", "sed", "hed", "ped", "ked",
+    "ger", "mer", "ner", "ser", "ter", "ver", "ker", "ber", "der",
+    "ard", "ant", "ent", "ist", "ism", "ity", "dom", "ship", "hood",
+    "ster", "ette", "ling", "ware", "ical", "ance", "ence", "pre",
+    "sub", "con", "pro",
+}
+_VALID_SHORT_BUSINESS_WORDS = {
+    "jm", "ac", "dc", "tv", "it", "ai", "hq", "mr", "ms", "dr", "st", "co",
+    "llc", "inc", "ltd", "usa", "nyc", "la", "sf", "air", "ace", "art", "bay",
+    "red", "top", "big", "all", "new", "one", "old", "oak", "sun", "sky",
+    "dry", "wet", "hot", "ice", "fix", "law", "tax", "pet", "car", "van",
+    "bus", "gas", "oil", "spa", "gym", "vet", "lab", "med", "bio", "eco",
+    "sys", "dev", "web", "app", "net", "hub", "box", "key", "max", "diy",
+    "bob", "joe", "dan", "tom", "tim", "jim", "sam", "ben", "ken", "ron",
+    "don", "ray", "lee", "jay", "amy", "ann", "sue", "kim", "son", "and",
+    "the", "for", "of",
+}
+_REAL_TRADE_WORDS = {
+    "painting", "paintings", "painters", "plumbing", "plumbers", "roofing",
+    "roofers", "refinishing", "construction", "remodeling", "cleaning",
+    "cleaners", "landscaping", "electrical", "electric", "heating", "cooling",
+    "hvac", "flooring", "carpentry", "masonry", "contracting", "contractors",
+    "builders", "services", "solutions", "designs", "studio", "realty",
+    "bathtub", "tile", "grout", "powerwash", "pressure", "restoration",
+    "llc", "inc", "corp",
+}
+
+
+def _is_corrupted_company_name(company: str, email_addr: str = "") -> bool:
+    cleaned = str(company or "").strip()
+    if not cleaned or " " not in cleaned:
+        return False
+
+    tokens = [
+        tok.strip(".,&'-").lower()
+        for tok in cleaned.split()
+        if tok.strip(".,&'-")
+    ]
+    if len(tokens) < 2:
+        return False
+
+    # Preserve obvious real business names containing valid trade/entity words
+    # when they have no tiny broken fragments.
+    has_real_trade = any(tok in _REAL_TRADE_WORDS for tok in tokens)
+
+    # Check if any token is an awkward regex-split fragment (e.g., "Mark Per", "Ing Ish")
+    for idx, tok in enumerate(tokens):
+        # Allow "Pro" when paired with a real trade word (e.g., "Pro Painting Services")
+        if tok == "pro" and has_real_trade:
+            continue
+        if tok in _BROKEN_CORRUPTION_FRAGMENTS and tok not in _VALID_SHORT_BUSINESS_WORDS:
+            return True
+        if idx == len(tokens) - 1 and len(tok) <= 3 and tok not in _VALID_SHORT_BUSINESS_WORDS:
+            return True
+
+    # All short non-business fragments (e.g., 2-3 char splits like "Ing Ish", "Ab Cde")
+    if all(len(tok) <= 3 and tok not in _VALID_SHORT_BUSINESS_WORDS for tok in tokens):
+        return True
+
+    # Detect when regex split a single continuous local-part word into two fragments
+    # (e.g. "Mark Per" from "...markper..." where neither side is a real trade word)
+    local_part = str(email_addr or "").split("@", 1)[0].lower()
+    joined = "".join(tokens)
+    if (
+        not has_real_trade
+        and local_part
+        and joined in local_part
+        and any(len(tok) <= 3 and tok not in _VALID_SHORT_BUSINESS_WORDS for tok in tokens)
+    ):
+        return True
+
+    return False
+
+
+async def _llm_find_corrupted_lead_ids(candidates: list[dict[str, Any]]) -> set[str]:
+    if not GROQ_API_KEY or not candidates:
+        return set()
+
+    flagged: set[str] = set()
+    client = AsyncGroq(api_key=GROQ_API_KEY)
+    batch_size = 40
+    for i in range(0, len(candidates), batch_size):
+        batch = candidates[i : i + batch_size]
+        items = [
+            {
+                "id": str(rec.get("id") or ""),
+                "email": str(rec.get("email") or ""),
+                "company": str(rec.get("company") or ""),
+            }
+            for rec in batch
+            if rec.get("id") and rec.get("company")
+        ]
+        if not items:
+            continue
+        try:
+            resp = await client.chat.completions.create(
+                model=GROQ_MODEL,
+                temperature=0.0,
+                response_format={"type": "json_object"},
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You audit a B2B leads database for corrupted company names created by a buggy string-splitting script. "
+                            "Examples of CORRUPTED garbage to flag: 'Mark Per', 'Ing Ish', 'Pain Ting', 'Car Pen', 'Win Dow', broken syllables, or truncated partial words. "
+                            "Examples of REAL company names to KEEP untouched: 'Mike Schultz Paintings', 'JM Bathtub Refinishing', 'Bob Smith Plumbing', 'Apex Roofing LLC'. "
+                            "Return strict JSON: {\"corrupted_ids\": [\"...\"]} containing ONLY IDs whose company field is corrupted garbage."
+                        ),
+                    },
+                    {"role": "user", "content": json.dumps(items)},
+                ],
+            )
+            parsed = json.loads(resp.choices[0].message.content or "{}")
+            for rec_id in parsed.get("corrupted_ids") or []:
+                if isinstance(rec_id, str) and rec_id.strip():
+                    flagged.add(rec_id.strip())
+        except Exception as exc:
+            logger.warning("Groq cleanup batch check fallback: %s", exc)
+    return flagged
+
+
+@app.api_route("/api/leads/cleanup", methods=["POST", "GET"])
+async def cleanup_corrupted_leads_route() -> dict[str, Any]:
+    leads = await pb.list_all_records("leads", sort="-created")
+    spaced_candidates: list[dict[str, Any]] = []
+    heuristic_ids: set[str] = set()
+
+    for lead in leads:
+        lead_id = str(lead.get("id") or "")
+        company = str(lead.get("company") or "").strip()
+        lead_email = str(lead.get("email") or "").strip().lower()
+        if not lead_id or not company or " " not in company:
+            continue
+        if _is_corrupted_company_name(company, lead_email):
+            heuristic_ids.add(lead_id)
+        else:
+            spaced_candidates.append(lead)
+
+    # Guard real trade companies with clean tokens against false-positive LLM flagging
+    llm_candidates = [
+        rec
+        for rec in spaced_candidates
+        if not any(
+            tok.strip(".,&'-").lower() in _REAL_TRADE_WORDS
+            for tok in str(rec.get("company") or "").split()
+        )
+    ]
+    llm_flagged_ids = await _llm_find_corrupted_lead_ids(llm_candidates)
+    corrupted_ids = heuristic_ids | llm_flagged_ids
+
+    cleaned_examples: list[dict[str, str]] = []
+    kept_examples: list[dict[str, str]] = []
+    cleaned_count = 0
+
+    for lead in leads:
+        lead_id = str(lead.get("id") or "")
+        company = str(lead.get("company") or "").strip()
+        lead_email = str(lead.get("email") or "").strip().lower()
+        if lead_id in corrupted_ids:
+            await pb.update_record(
+                "leads",
+                lead_id,
+                {"company": "", "first_name": "", "niche": ""},
+            )
+            cleaned_count += 1
+            if len(cleaned_examples) < 15:
+                cleaned_examples.append({"email": lead_email, "old_company": company})
+        elif company and len(kept_examples) < 15:
+            kept_examples.append({"email": lead_email, "company": company})
+
+    kept_count = max(0, len(leads) - cleaned_count)
+    await log_decision(
+        campaign_id="",
+        campaign_name="Lead Hygiene Cleanup",
+        category="personalization",
+        tool_name="leads_cleanup",
+        policy_status="allowed",
+        policy_note="Reset corrupted regex-split company names for clean AI re-inference",
+        what=f"Cleaned {cleaned_count} corrupted leads out of {len(leads)}",
+        why="Detected garbage space-split fragments (e.g., 'Mark Per', 'Ing Ish') while preserving real company names",
+        result=f"{cleaned_count} reset to blank · {kept_count} kept untouched",
+        duration_ms=80,
+        raw_payload={"cleaned_count": cleaned_count, "kept_count": kept_count},
+    )
+    return {
+        "ok": True,
+        "total_leads": len(leads),
+        "cleaned_count": cleaned_count,
+        "kept_count": kept_count,
+        "cleaned_examples": cleaned_examples,
+        "kept_examples": kept_examples,
+    }
 
 
 if __name__ == "__main__":
