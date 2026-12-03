@@ -232,6 +232,7 @@ COLLECTION_SPECS: list[tuple[str, list[tuple[str, str, bool, list[str] | None]]]
             ("last_name", "text", False, None),
             ("company", "text", False, None),
             ("niche", "text", False, None),
+            ("source_url", "text", False, None),
             ("intent_score", "number", False, None),
             ("tags", "json", False, None),
             ("last_emailed_at", "text", False, None),
@@ -363,6 +364,8 @@ class PocketBaseClient:
         self.admin_password = admin_password
         self.token: Optional[str] = None
         self._auth_lock = asyncio.Lock()
+        self._schema_lock = asyncio.Lock()
+        self._leads_schema_ensured = False
         self.http = httpx.AsyncClient(timeout=20.0)
 
     async def close(self) -> None:
@@ -547,6 +550,77 @@ class PocketBaseClient:
             "DELETE", f"/api/collections/{collection}/records/{record_id}"
         )
         return resp.status_code < 400
+
+    async def ensure_leads_source_url_field(self) -> bool:
+        if self._leads_schema_ensured:
+            return True
+
+        async with self._schema_lock:
+            if self._leads_schema_ensured:
+                return True
+            try:
+                col_data: Optional[dict[str, Any]] = None
+                resp = await self._request("GET", "/api/collections/leads")
+                if resp.status_code == 200:
+                    parsed = resp.json()
+                    if isinstance(parsed, dict) and parsed.get("name") == "leads":
+                        col_data = parsed
+                if col_data is None:
+                    list_resp = await self._request(
+                        "GET", "/api/collections", params={"perPage": 200}
+                    )
+                    if list_resp.status_code == 200:
+                        for item in list_resp.json().get("items", []) or []:
+                            if isinstance(item, dict) and item.get("name") == "leads":
+                                col_data = item
+                                break
+                if col_data is None:
+                    return False
+
+                fields_key = (
+                    "fields"
+                    if "fields" in col_data and isinstance(col_data["fields"], list)
+                    else "schema"
+                )
+                current_fields = list(col_data.get(fields_key) or [])
+                existing_names = {
+                    f.get("name") for f in current_fields if isinstance(f, dict)
+                }
+                if "source_url" in existing_names:
+                    self._leads_schema_ensured = True
+                    return True
+
+                new_field: dict[str, Any] = (
+                    {"name": "source_url", "type": "text", "required": False}
+                    if fields_key == "fields"
+                    else {
+                        "name": "source_url",
+                        "type": "text",
+                        "required": False,
+                        "options": {},
+                    }
+                )
+                col_id = str(col_data.get("id") or "leads")
+                patch_resp = await self._request(
+                    "PATCH",
+                    f"/api/collections/{col_id}",
+                    json_body={fields_key: current_fields + [new_field]},
+                )
+                if patch_resp.status_code < 400:
+                    self._leads_schema_ensured = True
+                    logger.info(
+                        "Ensured 'source_url' text field exists on PocketBase 'leads' collection."
+                    )
+                    return True
+                logger.warning(
+                    "Could not patch PocketBase 'leads' schema for source_url (%s): %s",
+                    patch_resp.status_code,
+                    patch_resp.text,
+                )
+                return False
+            except Exception as exc:
+                logger.warning("Skipping PocketBase leads schema check: %s", exc)
+                return False
 
 
 pb = PocketBaseClient(POCKETBASE_URL, POCKETBASE_ADMIN_EMAIL, POCKETBASE_ADMIN_PASSWORD)
@@ -1365,12 +1439,74 @@ def _fallback_parse_email_local_part(email_addr: str) -> dict[str, str]:
     }
 
 
+_BROAD_DIRECTORY_DOMAINS = {
+    "yelp.com", "yellowpages.com", "bbb.org", "thumbtack.com", "angi.com",
+    "angieslist.com", "homeadvisor.com", "google.com", "maps.google.com",
+    "facebook.com", "linkedin.com", "instagram.com", "nextdoor.com",
+    "houzz.com", "chamberofcommerce.com", "mapquest.com", "manta.com",
+}
+
+_DISTINCT_URL_NICHE_TOPICS = {
+    "tennis", "golf", "soccer", "baseball", "basketball", "hockey", "fishing",
+    "hunting", "automotive", "autorepair", "mechanic", "tires", "dealership",
+    "roofing", "plumbing", "hvac", "painting", "remodeling", "landscaping",
+    "bathtub", "refinishing", "cleaning", "dental", "dentist", "legal",
+    "attorney", "lawyer", "realty", "realestate", "mortgage", "crypto",
+    "casino", "jewelry", "fashion", "bakery", "pizza", "restaurant", "pets",
+    "veterinary", "wedding", "photography",
+}
+
+
+def _extract_source_domain(source_url: str) -> str:
+    raw = str(source_url or "").strip().lower()
+    if not raw:
+        return ""
+    candidate = raw if "://" in raw else f"https://{raw}"
+    try:
+        parsed = urlparse(candidate)
+        host = (parsed.netloc or parsed.path.split("/", 1)[0]).strip().lower()
+    except Exception:
+        host = raw.split("/", 1)[0].strip().lower()
+    if "@" in host:
+        host = host.split("@", 1)[1]
+    if ":" in host:
+        host = host.split(":", 1)[0]
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def _extract_domain_tokens(domain_host: str) -> set[str]:
+    if not domain_host:
+        return set()
+    parts = [p for p in domain_host.split(".") if p]
+    if len(parts) >= 2 and parts[-1] in {
+        "com", "net", "org", "co", "io", "ai", "biz", "info", "us", "uk", "ca", "au",
+    }:
+        parts = parts[:-1]
+    if len(parts) >= 2 and parts[-1] in {"co", "com"}:
+        parts = parts[:-1]
+    tokens: set[str] = set()
+    stop_tokens = {
+        "www", "shop", "store", "pro", "club", "site", "online", "web",
+        "home", "best", "top", "info", "blog", "news", "page", "hub", "app",
+        "the", "and", "for", "official",
+    }
+    for part in parts:
+        cleaned = part.replace("-", " ").replace("_", " ")
+        for tok in cleaned.split():
+            if len(tok) >= 3 and tok not in stop_tokens:
+                tokens.add(tok)
+    return tokens
+
+
 def _fallback_check_relevance(
-    business_niche: str, offer_niche: str, offer_name: str
+    business_niche: str, offer_niche: str, offer_name: str, source_url: str = ""
 ) -> dict[str, Any]:
     bn = str(business_niche or "").strip().lower()
     on = str(offer_niche or "").strip().lower()
     of_name = str(offer_name or "").strip().lower()
+    src_host = _extract_source_domain(source_url)
 
     if not on or on in ("general", "b2b", "business", "all", "other"):
         return {
@@ -1379,6 +1515,40 @@ def _fallback_check_relevance(
             "relevance_score": 70,
             "reason": f"Broad offer '{offer_name or offer_niche}' accepts lead niche '{business_niche or 'Unknown'}'",
         }
+
+    target_words = {
+        w
+        for w in f"{on} {of_name}".replace("/", " ").replace("&", " ").replace("-", " ").split()
+        if len(w) >= 3
+    }
+
+    if src_host:
+        is_broad_directory = (
+            src_host in _BROAD_DIRECTORY_DOMAINS
+            or "directory" in src_host
+            or "yellowpages" in src_host
+        )
+        if not is_broad_directory:
+            dom_tokens = _extract_domain_tokens(src_host)
+            conflicting_topics = (dom_tokens & _DISTINCT_URL_NICHE_TOPICS) - target_words
+            if conflicting_topics and not (dom_tokens & target_words):
+                topic_str = ", ".join(sorted(conflicting_topics))
+                return {
+                    "action": "skip",
+                    "relevant": False,
+                    "relevance_score": 10,
+                    "reason": (
+                        f"Source website '{src_host}' indicates unrelated niche ({topic_str}) "
+                        f"and does not align with '{offer_niche}' offer intent"
+                    ),
+                }
+            if dom_tokens & target_words:
+                return {
+                    "action": "send",
+                    "relevant": True,
+                    "relevance_score": 90,
+                    "reason": f"Source website '{src_host}' aligns with campaign offer niche '{offer_niche}'",
+                }
 
     if not bn:
         return {
@@ -1396,8 +1566,7 @@ def _fallback_check_relevance(
             "reason": f"Lead niche '{business_niche}' matches campaign offer niche '{offer_niche}'",
         }
 
-    bn_words = {w for w in bn.replace("&", " ").split() if len(w) >= 3}
-    target_words = {w for w in f"{on} {of_name}".replace("&", " ").split() if len(w) >= 3}
+    bn_words = {w for w in bn.replace("/", " ").replace("&", " ").split() if len(w) >= 3}
     if bn_words & target_words:
         return {
             "action": "send",
@@ -1504,8 +1673,9 @@ AGENT_TOOLS = [
         "function": {
             "name": "check_relevance",
             "description": (
-                "Compare a lead's inferred business_niche against the campaign's offer_niche using LLM reasoning. "
-                "Flags mismatches (e.g., Roofing offer vs Plumbing lead) as action='skip' and logs the reason."
+                "Compare a lead's inferred business_niche AND optional source_url website against the campaign's offer_niche "
+                "using LLM reasoning. Flags niche or source website mismatches (e.g., Fitness offer vs tennis-pro-shop.com, "
+                "or Roofing offer vs Plumbing lead) as action='skip' and logs the reason."
             ),
             "parameters": {
                 "type": "object",
@@ -1515,6 +1685,10 @@ AGENT_TOOLS = [
                     "offer_name": {"type": "string"},
                     "company_name": {"type": "string"},
                     "lead_email": {"type": "string"},
+                    "source_url": {
+                        "type": "string",
+                        "description": "Optional website URL or domain where the lead was scraped from.",
+                    },
                     "campaign_id": {"type": "string"},
                 },
                 "required": ["business_niche", "offer_niche"],
@@ -1550,9 +1724,9 @@ AGENT_TOOLS = [
         "function": {
             "name": "run_personalization_pipeline",
             "description": (
-                "Run the complete 3-step AI Personalization Pipeline for a lead email and target offer_niche: "
+                "Run the complete 3-step AI Personalization Pipeline for a lead email, optional source_url, and target offer_niche: "
                 "1) infer_lead_context(email) -> first_name, company_name, business_niche; "
-                "2) check_relevance(business_niche, offer_niche); "
+                "2) check_relevance(business_niche, offer_niche, source_url); "
                 "3) if relevant, write_icebreaker(first_name, company_name, business_niche, offer_niche). "
                 "Returns a clean JSON summary of the inference, relevance score, and icebreaker."
             ),
@@ -1565,7 +1739,11 @@ AGENT_TOOLS = [
                     },
                     "offer_niche": {
                         "type": "string",
-                        "description": "The target offer niche (e.g., 'Home Painting', 'Roofing', 'Plumbing').",
+                        "description": "The target offer niche (e.g., 'Fitness / Lose Weight', 'Home Painting', 'Roofing').",
+                    },
+                    "source_url": {
+                        "type": "string",
+                        "description": "Optional source website URL or domain where the lead was scraped from.",
                     },
                     "offer_name": {
                         "type": "string",
@@ -1719,13 +1897,25 @@ class GroqAutonomousAgent:
         offer_name: str = "",
         company_name: str = "",
         lead_email: str = "",
+        source_url: str = "",
     ) -> dict[str, Any]:
         bn = str(business_niche or "").strip()
         on = str(offer_niche or "").strip()
         of_name = str(offer_name or "").strip()
+        src_url = str(source_url or "").strip()
 
         if GROQ_API_KEY:
             try:
+                source_url_prompt = ""
+                if src_url:
+                    source_url_prompt = (
+                        " You are also a Website Niche Analyst. Analyze the provided source_url domain "
+                        "(e.g., tennis-pro-shop.com vs fitness-blender.com). If the offer niche is 'Fitness/Lose Weight' "
+                        "but the source_url indicates a completely unrelated niche like 'Tennis Equipment' or 'Auto Repair', "
+                        "set action='skip' and explain that the source website does not align with the offer intent. "
+                        "Only set action='send' if the source website's likely content aligns with the offer niche or is a broad local business directory."
+                    )
+
                 client = AsyncGroq(api_key=GROQ_API_KEY)
                 resp = await client.chat.completions.create(
                     model=GROQ_MODEL,
@@ -1738,7 +1928,8 @@ class GroqAutonomousAgent:
                                 "You are a strict B2B CPA campaign relevance filter protecting domain reputation. "
                                 "Compare the lead's inferred business_niche (and company_name/email) against the campaign's offer_niche and offer_name. "
                                 "Set action='send' ONLY if the offer genuinely fits the lead's trade or closely adjacent trade, OR if the campaign offer_niche is explicitly broad/general B2B. "
-                                "Set action='skip' whenever they do not align (for example: sending a 'Roofing' offer to a 'Plumbing' lead, or sending a home-services offer to an unrelated/unknown inbox). "
+                                "Set action='skip' whenever they do not align (for example: sending a 'Roofing' offer to a 'Plumbing' lead, or sending a home-services offer to an unrelated/unknown inbox)."
+                                f"{source_url_prompt} "
                                 "Return strict JSON: "
                                 '{"action": "send"|"skip", "relevant": true|false, "relevance_score": 0-100, "reason": "clear 1-sentence reason"}.'
                             ),
@@ -1749,6 +1940,7 @@ class GroqAutonomousAgent:
                                 f"Lead Email: {lead_email}\n"
                                 f"Lead Company: {company_name or 'Unknown'}\n"
                                 f"Lead Business Niche: {bn or 'Unknown'}\n"
+                                f"Source Website URL: {src_url or '(not provided)'}\n"
                                 f"Campaign Offer Name: {of_name or 'Partner Offer'}\n"
                                 f"Campaign Offer Niche: {on or 'General'}"
                             ),
@@ -1769,7 +1961,7 @@ class GroqAutonomousAgent:
                     or (
                         f"Matched '{bn}' with '{on or of_name}'"
                         if relevant
-                        else f"Skipped: '{bn or 'Unknown'}' does not match '{on or of_name}'"
+                        else f"Skipped: '{bn or src_url or 'Unknown'}' does not match '{on or of_name}'"
                     )
                 ).strip()
                 return {
@@ -1779,13 +1971,15 @@ class GroqAutonomousAgent:
                     "reason": reason,
                     "business_niche": bn,
                     "offer_niche": on,
+                    "source_url": src_url,
                 }
             except Exception as exc:
                 logger.warning("Groq check_relevance fallback: %s", exc)
 
-        fb = _fallback_check_relevance(bn, on, of_name)
+        fb = _fallback_check_relevance(bn, on, of_name, source_url=src_url)
         fb["business_niche"] = bn
         fb["offer_niche"] = on
+        fb["source_url"] = src_url
         return fb
 
     async def _llm_write_icebreaker(
@@ -2090,6 +2284,7 @@ class GroqAutonomousAgent:
             offer_name = str(args.get("offer_name") or "").strip()
             company_name = str(args.get("company_name") or "").strip()
             lead_email = str(args.get("lead_email") or "").strip().lower()
+            source_url = str(args.get("source_url") or "").strip()
             cid = str(args.get("campaign_id") or "")
 
             rel = await self._llm_check_relevance(
@@ -2098,6 +2293,7 @@ class GroqAutonomousAgent:
                 offer_name=offer_name,
                 company_name=company_name,
                 lead_email=lead_email,
+                source_url=source_url,
             )
             dur = int((time.perf_counter() - started) * 1000)
             is_skip = rel["action"] == "skip"
@@ -2107,9 +2303,9 @@ class GroqAutonomousAgent:
                 category="personalization",
                 tool_name=tool_name,
                 policy_status="blocked_by_policy" if is_skip else "allowed",
-                policy_note="AI relevance gate active (niche alignment check)",
+                policy_note="AI relevance gate active (niche + source_url validation)" if source_url else "AI relevance gate active (niche alignment check)",
                 what=(
-                    f"Skipped {lead_email or company_name or 'lead'} — niche mismatch"
+                    f"Skipped {lead_email or company_name or 'lead'} — niche/URL mismatch"
                     if is_skip
                     else f"Approved {lead_email or company_name or 'lead'} for {offer_name or offer_niche}"
                 ),
@@ -2162,6 +2358,7 @@ class GroqAutonomousAgent:
         if tool_name == "run_personalization_pipeline":
             email_val = str(args.get("email") or "").strip().lower()
             offer_niche = str(args.get("offer_niche") or "").strip()
+            source_url = str(args.get("source_url") or "").strip()
             offer_name = str(args.get("offer_name") or "").strip()
             ab_hook = str(args.get("ab_hook") or "").strip()
             cid = str(args.get("campaign_id") or "").strip()
@@ -2179,13 +2376,14 @@ class GroqAutonomousAgent:
             company_name = str(inferred.get("company_name") or "").strip()
             business_niche = str(inferred.get("business_niche") or "").strip()
 
-            # Step 2: Check Relevance against offer_niche
+            # Step 2: Check Relevance against offer_niche (and source_url if provided)
             rel = await self._llm_check_relevance(
                 business_niche=business_niche,
                 offer_niche=offer_niche,
                 offer_name=offer_name,
                 company_name=company_name,
                 lead_email=email_val,
+                source_url=source_url,
             )
 
             # Step 3: If relevant (and not globally suppressed), generate Icebreaker
@@ -2206,6 +2404,7 @@ class GroqAutonomousAgent:
             summary = {
                 "ok": True,
                 "email": email_val,
+                "source_url": source_url or None,
                 "offer_niche": offer_niche,
                 "globally_suppressed": bool(suppressed),
                 "inference": {
@@ -2220,6 +2419,7 @@ class GroqAutonomousAgent:
                     "relevant": is_relevant,
                     "relevance_score": int(rel.get("relevance_score") or 0),
                     "reason": rel.get("reason", ""),
+                    "source_url": source_url or "",
                 },
                 "icebreaker": icebreaker_text or None,
                 "status": (
@@ -2308,6 +2508,12 @@ class GroqAutonomousAgent:
                     continue
 
                 lead_email_clean = str(lead.get("email") or "").strip().lower()
+                lead_source_url = str(
+                    lead.get("source_url")
+                    or lead.get("website")
+                    or lead.get("url")
+                    or ""
+                ).strip()
 
                 # Pipeline Step 1: Infer Context
                 ctx = await self.execute_tool(
@@ -2326,7 +2532,7 @@ class GroqAutonomousAgent:
                 inferred_company = str(ctx.get("company_name") or "")
                 inferred_niche = str(ctx.get("business_niche") or "")
 
-                # Pipeline Step 2: Check Relevance
+                # Pipeline Step 2: Check Relevance (including Source Website URL validation)
                 rel = await self.execute_tool(
                     "check_relevance",
                     {
@@ -2335,6 +2541,7 @@ class GroqAutonomousAgent:
                         "offer_name": offer_name,
                         "company_name": inferred_company,
                         "lead_email": lead_email_clean,
+                        "source_url": lead_source_url,
                         "campaign_id": cid,
                     },
                     goal,
@@ -2537,9 +2744,9 @@ class GroqAutonomousAgent:
             "Always inspect the live portfolio first with get_portfolio_snapshot before recommending or making changes. "
             "For Personalization at Scale, before sending any email, ALWAYS enforce the 3-step sequence in order: "
             "1) infer_lead_context (read the email string like a human to infer first_name, company_name, business_niche), "
-            "2) check_relevance (verify business_niche matches offer_niche, skipping mismatches like Roofing vs Plumbing), "
+            "2) check_relevance (verify business_niche AND optional source_url website domain align with offer_niche, skipping mismatches like Roofing vs Plumbing or Fitness vs tennis-pro-shop.com), "
             "3) write_icebreaker (craft a hyper-personalized first sentence referencing the inferred company and niche). "
-            "When asked to run or test personalization on an email and offer niche, call run_personalization_pipeline directly. "
+            "When asked to run or test personalization on an email and offer niche (with or without a source_url), call run_personalization_pipeline directly. "
             "Calling generate_and_dispatch_wave executes this 3-step pipeline automatically under PolicyEngine guardrails "
             "(Global Suppression, 14-day cross-offer cooldown, warm-up caps, and <3% bounce limits). "
             "Promote clear A/B winners, check unread replies, and respond in 2-4 crisp, reassuring sentences explaining what you checked and did."
@@ -2632,6 +2839,10 @@ async def lifespan(_app: FastAPI):
         replace_existing=True,
     )
     scheduler.start()
+    try:
+        await pb.ensure_leads_source_url_field()
+    except Exception as exc:
+        logger.warning("Startup leads schema check deferred: %s", exc)
     logger.info("Income Engine API started (PocketBase=%s)", POCKETBASE_URL)
     try:
         yield
@@ -3188,13 +3399,30 @@ def _is_valid_email(addr: str) -> bool:
     return bool(sep and local and domain)
 
 
+def _normalize_csv_header(raw_key: Any) -> str:
+    cleaned = (
+        str(raw_key)
+        .lstrip("\ufeff")
+        .strip()
+        .lower()
+        .replace("-", "_")
+        .replace(" ", "_")
+        .replace(".", "_")
+    )
+    return "_".join(part for part in cleaned.split("_") if part)
+
+
 def _normalize_csv_row(raw_row: dict[Any, Any]) -> dict[str, str]:
     norm: dict[str, str] = {}
     for k, v in raw_row.items():
         if k is None:
             continue
-        key = str(k).strip().lower().replace(" ", "_").replace("-", "_")
-        norm[key] = str(v).strip() if v is not None else ""
+        key = _normalize_csv_header(k)
+        if not key:
+            continue
+        val = str(v).strip() if v is not None else ""
+        if key not in norm or not norm[key]:
+            norm[key] = val
 
     email_val = (
         norm.get("email")
@@ -3226,6 +3454,15 @@ def _normalize_csv_row(raw_row: dict[Any, Any]) -> dict[str, str]:
         or norm.get("category")
         or ""
     ).strip()
+    source_url = (
+        norm.get("source_url")
+        or norm.get("website")
+        or norm.get("scraped_from")
+        or norm.get("url")
+        or norm.get("domain")
+        or norm.get("website_url")
+        or ""
+    ).strip()
 
     return {
         "email": email_val,
@@ -3233,6 +3470,7 @@ def _normalize_csv_row(raw_row: dict[Any, Any]) -> dict[str, str]:
         "last_name": last_name,
         "company": company,
         "niche": niche,
+        "source_url": source_url,
     }
 
 
@@ -3270,6 +3508,7 @@ async def _save_leads_to_pocketbase(
     if not valid_rows:
         return []
 
+    await pb.ensure_leads_source_url_field()
     existing = await pb.list_all_records("leads")
     existing_by_email = {
         str(rec.get("email") or "").strip().lower(): rec
@@ -3289,7 +3528,7 @@ async def _save_leads_to_pocketbase(
         if addr in existing_by_email:
             current = existing_by_email[addr]
             patch: dict[str, Any] = {}
-            for field in ("first_name", "last_name", "company", "niche"):
+            for field in ("first_name", "last_name", "company", "niche", "source_url"):
                 if row[field] and row[field] != current.get(field):
                     patch[field] = row[field]
             if patch and current.get("id"):
@@ -3306,6 +3545,7 @@ async def _save_leads_to_pocketbase(
                 "last_name": row["last_name"],
                 "company": row["company"],
                 "niche": row["niche"],
+                "source_url": row.get("source_url", ""),
                 "sequence_paused": False,
                 "sequence_status": "new",
             }
@@ -3408,8 +3648,12 @@ async def merge_uploaded_lead_lists(request: Request) -> dict[str, Any]:
                     "last_name": row.get("last_name") or v_row.get("last_name", ""),
                     "company": row.get("company") or v_row.get("company", ""),
                     "niche": row.get("niche") or v_row.get("niche", ""),
+                    "source_url": row.get("source_url") or v_row.get("source_url", ""),
                 }
             )
+
+    if matched:
+        await _save_leads_to_pocketbase(matched)
 
     unmatched = max(0, len(extracted["rows"]) - len(matched))
     merged_id = f"merged_{uuid.uuid4().hex[:12]}"
