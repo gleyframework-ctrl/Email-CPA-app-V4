@@ -335,7 +335,7 @@ function functionalUpdate(updater, input) {
 * @returns `true` if `value` is a number that is `>= 0` and not `Infinity`.
 */
 function isValidTimeout(value) {
-	return typeof value === "number" && value >= 0 && value !== Infinity;
+	return typeof value === "number" && value >= 0 && value !== 1e400;
 }
 /**
 * Calculates how long until data updated at `updatedAt` becomes stale.
@@ -882,7 +882,7 @@ var Removable = class {
 	* @param newGcTime - The `gcTime` from the latest options, if any.
 	*/
 	updateGcTime(newGcTime) {
-		this.gcTime = Math.max(this.gcTime || 0, newGcTime ?? (isServer() ? Infinity : 3e5));
+		this.gcTime = Math.max(this.gcTime || 0, newGcTime ?? (isServer() ? 1e400 : 3e5));
 	}
 	/**
 	* Cancels the scheduled removal, if there is one.
@@ -2713,8 +2713,7 @@ var QueryClient = class {
 	*/
 	setQueryData(queryKey, updater, options) {
 		const defaultedOptions = this.defaultQueryOptions({ queryKey });
-		const prevData = this.#queryCache.get(defaultedOptions.queryHash)?.state.data;
-		const data = functionalUpdate(updater, prevData);
+		const data = functionalUpdate(updater, this.#queryCache.get(defaultedOptions.queryHash)?.state.data);
 		if (data === void 0) return;
 		return this.#queryCache.build(this, defaultedOptions).setData(data, {
 			...options,

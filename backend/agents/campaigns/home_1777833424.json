@@ -1,0 +1,9 @@
+{
+  "niche": "insurance",
+  "payout": 15.0,
+  "cpcmos": {
+    "low": 0.09,
+    "high": 0.225
+  },
+  "ltv": 108.0
+}

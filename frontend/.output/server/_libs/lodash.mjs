@@ -1983,7 +1983,7 @@ var require_isBuffer = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 // ../node_modules/.bun/lodash@4.18.1/node_modules/lodash/_isIndex.js
 var require__isIndex = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 	/** Used as references for various `Number` constants. */
-	var MAX_SAFE_INTEGER = 9007199254740991;
+	var MAX_SAFE_INTEGER = 0x1fffffffffffff;
 	/** Used to detect unsigned integer values. */
 	var reIsUint = /^(?:0|[1-9]\d*)$/;
 	/**
@@ -2004,7 +2004,7 @@ var require__isIndex = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 // ../node_modules/.bun/lodash@4.18.1/node_modules/lodash/isLength.js
 var require_isLength = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 	/** Used as references for various `Number` constants. */
-	var MAX_SAFE_INTEGER = 9007199254740991;
+	var MAX_SAFE_INTEGER = 0x1fffffffffffff;
 	/**
 	* Checks if `value` is a valid array-like length.
 	*

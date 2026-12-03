@@ -1381,7 +1381,7 @@ function loggish(transform) {
 			if (!(base % 1) && (specifier = formatSpecifier(specifier)).precision == null) specifier.trim = true;
 			specifier = format(specifier);
 		}
-		if (count === Infinity) return specifier;
+		if (count === 1e400) return specifier;
 		const k = Math.max(1, base * count / scale.ticks().length);
 		return (d) => {
 			let i = d / pows(Math.round(logs(d)));

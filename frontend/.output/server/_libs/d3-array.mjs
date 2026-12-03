@@ -192,7 +192,7 @@ function min(values, valueof) {
 	}
 	return min;
 }
-function quickselect(array, k, left = 0, right = Infinity, compare) {
+function quickselect(array, k, left = 0, right = 1e400, compare) {
 	k = Math.floor(k);
 	left = Math.floor(Math.max(0, left));
 	right = Math.floor(Math.min(array.length - 1, right));

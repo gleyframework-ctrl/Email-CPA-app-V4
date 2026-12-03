@@ -161,9 +161,9 @@ function formatLocale(locale) {
 					}
 				}
 			}
-			if (comma && !zero) value = group(value, Infinity);
+			if (comma && !zero) value = group(value, 1e400);
 			var length = valuePrefix.length + value.length + valueSuffix.length, padding = length < width ? new Array(width - length + 1).join(fill) : "";
-			if (comma && zero) value = group(padding + value, padding.length ? width - valueSuffix.length : Infinity), padding = "";
+			if (comma && zero) value = group(padding + value, padding.length ? width - valueSuffix.length : 1e400), padding = "";
 			switch (align) {
 				case "<":
 					value = valuePrefix + value + valueSuffix + padding;

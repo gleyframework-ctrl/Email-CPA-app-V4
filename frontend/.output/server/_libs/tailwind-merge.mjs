@@ -1,4 +1,4 @@
-// ../node_modules/.bun/tailwind-merge@3.7.1/node_modules/tailwind-merge/dist/bundle-mjs.mjs
+// ../node_modules/.bun/tailwind-merge@3.7.3/node_modules/tailwind-merge/dist/bundle-mjs.mjs
 /**
 * Concatenates two arrays faster than the array spread operator.
 */
@@ -82,18 +82,12 @@ var createClassMap = (config) => {
 };
 var processClassGroups = (classGroups, theme) => {
 	const classMap = createClassPartObject();
-	for (const classGroupId in classGroups) {
-		const group = classGroups[classGroupId];
-		processClassesRecursively(group, classMap, classGroupId, theme);
-	}
+	for (const classGroupId in classGroups) processClassesRecursively(classGroups[classGroupId], classMap, classGroupId, theme);
 	return classMap;
 };
 var processClassesRecursively = (classGroup, classPartObject, classGroupId, theme) => {
 	const len = classGroup.length;
-	for (let i = 0; i < len; i++) {
-		const classDefinition = classGroup[i];
-		processClassDefinition(classDefinition, classPartObject, classGroupId, theme);
-	}
+	for (let i = 0; i < len; i++) processClassDefinition(classGroup[i], classPartObject, classGroupId, theme);
 };
 var processClassDefinition = (classDefinition, classPartObject, classGroupId, theme) => {
 	if (typeof classDefinition === "string") {
@@ -421,6 +415,7 @@ var arbitraryVariableRegex = /^\((?:(\w[\w-]*):)?(.+)\)$/i;
 var fractionRegex = /^\d+(?:\.\d+)?\/\d+(?:\.\d+)?$/;
 var tshirtUnitRegex = /^(\d+(\.\d+)?)?(xs|sm|md|lg|xl)$/;
 var lengthUnitRegex = /\d+(%|px|r?em|[sdl]?v([hwib]|min|max)|pt|pc|in|cm|mm|Q|cap|ch|ex|r?lh|cq(w|h|i|b|min|max))|\b(calc|min|max|clamp)\(.+\)|^--spacing\(.+\)|^0$/;
+var fontRelativeLengthRegex = /^[+-]?(?:\d*\.)?\d+(?:[eE][+-]?\d+)?(?:r?ic|r(?:cap|ch|ex))$/;
 var colorFunctionRegex = /^(rgba?|hsla?|hwb|(ok)?(lab|lch)|color-mix|color|light-dark|contrast-color|device-cmyk|--alpha)\(.+\)$/i;
 var maskPositionRegex = /^(?:_*[+-]?(?:\d|\.\d)|[\w-]+\(|_*(?:inherit|initial|revert(?:-layer)?|unset)_*$)/i;
 var shadowRegex = /^(inset_)?-?((\d+)?\.?(\d+)[a-z]+|0)_-?((\d+)?\.?(\d+)[a-z]+|0)/;
@@ -431,7 +426,7 @@ var isInteger = (value) => !!value && Number.isInteger(Number(value));
 var isPercent = (value) => value.endsWith("%") && isNumber(value.slice(0, -1));
 var isTshirtSize = (value) => tshirtUnitRegex.test(value);
 var isAny = () => true;
-var isLengthOnly = (value) => lengthUnitRegex.test(value) && !colorFunctionRegex.test(value);
+var isLengthOnly = (value) => (lengthUnitRegex.test(value) || fontRelativeLengthRegex.test(value)) && !colorFunctionRegex.test(value);
 var isMaskPosition = (value) => maskPositionRegex.test(value) && !colorFunctionRegex.test(value);
 var isNever = () => false;
 var isShadow = (value) => shadowRegex.test(value);
@@ -595,6 +590,7 @@ var getDefaultConfig = () => {
 		"min",
 		"max",
 		"fr",
+		isNumber,
 		isArbitraryVariable,
 		isArbitraryValue
 	];
@@ -968,6 +964,37 @@ var getDefaultConfig = () => {
 			* @see https://tailwindcss.com/docs/isolation
 			*/
 			isolation: ["isolate", "isolation-auto"],
+			/**
+			* Contain
+			* @see https://github.com/tailwindlabs/tailwindcss/pull/12993
+			*/
+			contain: [{ contain: [
+				"none",
+				"content",
+				"strict",
+				isArbitraryVariable,
+				isArbitraryValue
+			] }],
+			/**
+			* Contain Size
+			* @see https://github.com/tailwindlabs/tailwindcss/pull/12993
+			*/
+			"contain-size": [{ contain: ["size", "inline-size"] }],
+			/**
+			* Contain Layout
+			* @see https://github.com/tailwindlabs/tailwindcss/pull/12993
+			*/
+			"contain-layout": ["contain-layout"],
+			/**
+			* Contain Paint
+			* @see https://github.com/tailwindlabs/tailwindcss/pull/12993
+			*/
+			"contain-paint": ["contain-paint"],
+			/**
+			* Contain Style
+			* @see https://github.com/tailwindlabs/tailwindcss/pull/12993
+			*/
+			"contain-style": ["contain-style"],
 			/**
 			* Object Fit
 			* @see https://tailwindcss.com/docs/object-fit
@@ -1584,6 +1611,7 @@ var getDefaultConfig = () => {
 				"extra-expanded",
 				"ultra-expanded",
 				isPercent,
+				isArbitraryVariable,
 				isArbitraryValue
 			] }],
 			/**
@@ -1599,7 +1627,7 @@ var getDefaultConfig = () => {
 			* Font Feature Settings
 			* @see https://tailwindcss.com/docs/font-feature-settings
 			*/
-			"font-features": [{ "font-features": [isArbitraryValue] }],
+			"font-features": [{ "font-features": [isArbitraryVariable, isArbitraryValue] }],
 			/**
 			* Font Variant Numeric
 			* @see https://tailwindcss.com/docs/font-variant-numeric
@@ -1762,11 +1790,12 @@ var getDefaultConfig = () => {
 			* Text Overflow
 			* @see https://tailwindcss.com/docs/text-overflow
 			*/
-			"text-overflow": [
-				"truncate",
-				"text-ellipsis",
-				"text-clip"
-			],
+			"text-overflow": ["text-ellipsis", "text-clip"],
+			/**
+			* Truncate
+			* @see https://tailwindcss.com/docs/text-overflow
+			*/
+			truncate: ["truncate"],
 			/**
 			* Text Wrap
 			* @see https://tailwindcss.com/docs/text-wrap
@@ -2369,7 +2398,11 @@ var getDefaultConfig = () => {
 			* Mask Image
 			* @see https://tailwindcss.com/docs/mask-image
 			*/
-			"mask-image-linear-pos": [{ "mask-linear": [isNumber] }],
+			"mask-image-linear-pos": [{ "mask-linear": [
+				isNumber,
+				isArbitraryVariable,
+				isArbitraryValue
+			] }],
 			"mask-image-linear-from-pos": [{ "mask-linear-from": scaleMaskImagePosition() }],
 			"mask-image-linear-to-pos": [{ "mask-linear-to": scaleMaskImagePosition() }],
 			"mask-image-linear-from-color": [{ "mask-linear-from": scaleColor() }],
@@ -2408,8 +2441,12 @@ var getDefaultConfig = () => {
 				closest: ["side", "corner"],
 				farthest: ["side", "corner"]
 			}] }],
-			"mask-image-radial-pos": [{ "mask-radial-at": scalePosition() }],
-			"mask-image-conic-pos": [{ "mask-conic": [isNumber] }],
+			"mask-image-radial-pos": [{ "mask-radial-at": scalePositionWithArbitrary() }],
+			"mask-image-conic-pos": [{ "mask-conic": [
+				isNumber,
+				isArbitraryVariable,
+				isArbitraryValue
+			] }],
 			"mask-image-conic-from-pos": [{ "mask-conic-from": scaleMaskImagePosition() }],
 			"mask-image-conic-to-pos": [{ "mask-conic-to": scaleMaskImagePosition() }],
 			"mask-image-conic-from-color": [{ "mask-conic-from": scaleColor() }],
@@ -2843,6 +2880,17 @@ var getDefaultConfig = () => {
 			*/
 			"transform-style": [{ transform: ["3d", "flat"] }],
 			/**
+			* Transform Box
+			* @see https://github.com/tailwindlabs/tailwindcss/pull/13248
+			*/
+			"transform-box": [{ transform: [
+				"content",
+				"border",
+				"fill",
+				"stroke",
+				"view"
+			] }],
+			/**
 			* Translate
 			* @see https://tailwindcss.com/docs/translate
 			*/
@@ -2867,6 +2915,11 @@ var getDefaultConfig = () => {
 			* @see https://tailwindcss.com/docs/translate
 			*/
 			"translate-none": ["translate-none"],
+			/**
+			* Translate 3D
+			* @see https://github.com/tailwindlabs/tailwindcss/pull/13248
+			*/
+			"translate-3d": ["translate-3d"],
 			/**
 			* Zoom
 			* @see https://tailwindcss.com/docs/zoom
@@ -3306,6 +3359,7 @@ var getDefaultConfig = () => {
 				"mb"
 			],
 			size: ["w", "h"],
+			"font-size": ["leading"],
 			"fvn-normal": [
 				"fvn-ordinal",
 				"fvn-slashed-zero",
@@ -3319,6 +3373,13 @@ var getDefaultConfig = () => {
 			"fvn-spacing": ["fvn-normal"],
 			"fvn-fraction": ["fvn-normal"],
 			"line-clamp": ["display", "overflow"],
+			truncate: [
+				"text-overflow",
+				"overflow",
+				"overflow-x",
+				"overflow-y",
+				"whitespace"
+			],
 			sr: [
 				"not-sr",
 				"position",
@@ -3441,8 +3502,13 @@ var getDefaultConfig = () => {
 				"translate",
 				"translate-x",
 				"translate-y",
-				"translate-z"
+				"translate-z",
+				"translate-3d"
 			],
+			"translate-x": ["translate-none"],
+			"translate-y": ["translate-none"],
+			"translate-z": ["translate-none"],
+			"translate-3d": ["translate-none"],
 			"scroll-m": [
 				"scroll-mx",
 				"scroll-my",
@@ -3491,6 +3557,16 @@ var getDefaultConfig = () => {
 				"scroll-pt",
 				"scroll-pb"
 			],
+			contain: [
+				"contain-size",
+				"contain-layout",
+				"contain-paint",
+				"contain-style"
+			],
+			"contain-size": ["contain"],
+			"contain-layout": ["contain"],
+			"contain-paint": ["contain"],
+			"contain-style": ["contain"],
 			touch: [
 				"touch-x",
 				"touch-y",

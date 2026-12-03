@@ -1,8 +1,4 @@
-import "node:http";
 import { PassThrough, Readable } from "node:stream";
-import "node:stream/promises";
-import "node:https";
-import "node:http2";
 // ../node_modules/.bun/rou3@1.0.0/node_modules/rou3/dist/index.mjs
 var NullProtoObj = /* @__PURE__ */ (() => {
 	const e = function() {};

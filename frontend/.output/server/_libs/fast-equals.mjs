@@ -1,4 +1,4 @@
-// ../node_modules/.bun/fast-equals@5.4.5/node_modules/fast-equals/dist/es/index.mjs
+// ../node_modules/.bun/fast-equals@5.4.7/node_modules/fast-equals/dist/es/index.mjs
 var { getOwnPropertyNames, getOwnPropertySymbols } = Object;
 var { hasOwnProperty } = Object.prototype;
 /**
@@ -24,8 +24,10 @@ function createIsCircular(areItemsEqual) {
 		cache.set(a, b);
 		cache.set(b, a);
 		const result = areItemsEqual(a, b, state);
-		cache.delete(a);
-		cache.delete(b);
+		if (cachedA) cache.set(a, cachedA);
+		else cache.delete(a);
+		if (cachedB) cache.set(b, cachedB);
+		else cache.delete(b);
 		return result;
 	};
 }
@@ -269,7 +271,7 @@ function areSetsEqual(a, b, state) {
 */
 function areTypedArraysEqual(a, b) {
 	let index = a.length;
-	if (b.length !== index || a.byteOffset !== b.byteOffset) return false;
+	if (b.length !== index) return false;
 	const tag = getTypedArrayTag.call(a);
 	if (tag === "Float64Array" || tag === "Float32Array" || tag === "Float16Array") {
 		while (index-- > 0) if (a[index] !== b[index] && (a[index] === a[index] || b[index] === b[index])) return false;
@@ -282,32 +284,44 @@ function areTypedArraysEqual(a, b) {
 * Whether the URL instances are equal in value.
 */
 function areUrlsEqual(a, b) {
-	if (a.href === b.href) return true;
-	return a.protocol === b.protocol && a.username === b.username && a.password === b.password && a.host === b.host && a.pathname === b.pathname && a.hash === b.hash && areSearchParamsEqual(a.searchParams, b.searchParams);
+	const hrefA = a.href;
+	const hrefB = b.href;
+	if (hrefA === hrefB) return true;
+	const length = hrefA.length;
+	if (length !== hrefB.length) return false;
+	const start = hrefA.indexOf("?");
+	if (start === -1 || start !== hrefB.indexOf("?") || hrefA.slice(0, start) !== hrefB.slice(0, start)) return false;
+	let end = hrefA.indexOf("#");
+	if (end === -1) {
+		if (hrefB.includes("#", start)) return false;
+		end = length;
+	} else if (end < start || hrefB.indexOf("#", start) !== end || hrefA.slice(end) !== hrefB.slice(end)) return false;
+	const queryA = hrefA.slice(start + 1, end);
+	return queryA.includes("&") && areSortedPairsEqual(queryA, hrefB.slice(start + 1, end));
 }
 /**
-* Whether the search params passed are equal in value.
+* Whether two serialized query strings hold the same pairs, regardless of the order they appear in.
 *
 * @note
 * Order is not significant, matching how the other unordered collections in the library are
 * compared. Repeated keys are, so this is a comparison of multisets rather than of sets:
 * `a=1&a=2` is equal to `a=2&a=1`, but not to `a=1&a=1`.
-*/
-function areSearchParamsEqual(a, b) {
-	const serializedA = a.toString();
-	const serializedB = b.toString();
-	return serializedA === serializedB || sortSearchParams(serializedA) === sortSearchParams(serializedB);
-}
-/**
-* Reorder a serialized query string so that params holding the same pairs compare as equal
-* regardless of the order they appear in.
 *
-* @note
-* The serializer percent-encodes `&` and `=` wherever they appear inside a name or a value, so
-* splitting on `&` recovers exactly the pairs and nothing else.
+* In a URL's query as written, the parser treats every `&` as a separator, so splitting on it
+* recovers exactly the pairs and nothing else. Empty pairs (from `a=1&` or `a=1&&b=2`) are kept, so
+* they count like any other pair.
+*
+* Callers only reach this once they know the strings differ, so it does not check `===` first.
 */
-function sortSearchParams(serialized) {
-	return serialized.split("&").sort().join("&");
+function areSortedPairsEqual(serializedA, serializedB) {
+	const pairsA = serializedA.split("&");
+	const pairsB = serializedB.split("&");
+	const length = pairsA.length;
+	if (length !== pairsB.length) return false;
+	pairsA.sort();
+	pairsB.sort();
+	for (let index = 0; index < length; ++index) if (pairsA[index] !== pairsB[index]) return false;
+	return true;
 }
 function isReactProperty(a, b, property) {
 	return (property === REACT_OWNER || property === PREACT_OWNER || property === PREACT_VNODE) && !!(a.$$typeof || b.$$typeof);
@@ -418,12 +432,14 @@ function createEqualityComparatorConfig({ circular, createCustomConfig, strict }
 		const areMapsEqual = createIsCircular(config.areMapsEqual);
 		const areObjectsEqual = createIsCircular(config.areObjectsEqual);
 		const areSetsEqual = createIsCircular(config.areSetsEqual);
+		const areTypedArraysEqual = strict ? createIsCircular(config.areTypedArraysEqual) : config.areTypedArraysEqual;
 		config = Object.assign({}, config, {
 			areArraysEqual,
 			areErrorsEqual,
 			areMapsEqual,
 			areObjectsEqual,
-			areSetsEqual
+			areSetsEqual,
+			areTypedArraysEqual
 		});
 	}
 	return config;

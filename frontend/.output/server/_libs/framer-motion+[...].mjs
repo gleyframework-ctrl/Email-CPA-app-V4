@@ -1,6 +1,6 @@
-import { i as __toESM } from "../_runtime.mjs";
+import { o as __toESM } from "../_runtime.mjs";
 import { u as require_react } from "./@floating-ui/react-dom+[...].mjs";
-import { c as require_jsx_runtime } from "./@radix-ui/react-collection+[...].mjs";
+import { P as require_jsx_runtime } from "./@radix-ui/react-alert-dialog+[...].mjs";
 // ../node_modules/.bun/framer-motion@13.5.1+ab9c01e4ccdf52df/node_modules/framer-motion/dist/es/context/LayoutGroupContext.mjs
 var import_jsx_runtime = require_jsx_runtime();
 var import_react = /* @__PURE__ */ __toESM(require_react(), 1);
@@ -493,7 +493,7 @@ function hueToRgb(p, q, t) {
 	if (t < 0) t += 1;
 	if (t > 1) t -= 1;
 	if (t < 1 / 6) return p + (q - p) * 6 * t;
-	if (t < 1 / 2) return q;
+	if (t < .5) return q;
 	if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
 	return p;
 }
@@ -848,7 +848,7 @@ function calcGeneratorDuration(generator, timeStep = 50, maxDuration = maxGenera
 		state = generator.next(duration);
 		keyframes?.push(state.value);
 	}
-	return duration >= maxDuration ? Infinity : duration;
+	return duration >= maxDuration ? 1e400 : duration;
 }
 // ../node_modules/.bun/motion-dom@13.5.1/node_modules/motion-dom/dist/es/animation/generators/utils/create-generator-easing.mjs
 /**
@@ -983,7 +983,7 @@ function findSpring({ duration = springDefaults.duration, bounce = springDefault
 * spring. Relational rather than Number.isFinite so numeric strings still
 * coerce.
 */
-var isValidPhysics = (value, canBeZero) => (canBeZero ? value >= 0 : value > 0) && value < Infinity;
+var isValidPhysics = (value, canBeZero) => (canBeZero ? value >= 0 : value > 0) && value < 1e400;
 /**
 * Returns value if it's usable spring physics, otherwise undefined so callers
 * fall back to the default. An explicit `undefined`, e.g. from a forwarded
@@ -1156,7 +1156,7 @@ function spring(optionsOrVisualDuration = springDefaults.visualDuration, bounce 
 		* creep at stiffness / damping. Negative bounce needs the exact
 		* curve, so time-defined springs are exempt.
 		*/
-		const limit = isTimeDefined ? Infinity : 300 / dampedAngularFreq;
+		const limit = isTimeDefined ? 1e400 : 300 / dampedAngularFreq;
 		const decayAt = (rate, t) => Math.exp(t > limit ? -rate * limit - decay * (t - limit) : -rate * t);
 		const c = {
 			S: 0,
@@ -5277,7 +5277,7 @@ function createAnimationState(visualElement) {
 		* Once a type has been deactivated, lower-priority variant labels
 		* re-animate so variant children animate back too.
 		*/
-		let removedVariantIndex = Infinity;
+		let removedVariantIndex = 1e400;
 		/**
 		* Variant labels are inherited from the closest variant-controlling
 		* ancestor, unless an element on the way has inherit={false}.
@@ -8260,8 +8260,8 @@ function getVelocity(history, timeDelta) {
 		x: (lastPoint.x - timestampedPoint.x) / seconds,
 		y: (lastPoint.y - timestampedPoint.y) / seconds
 	};
-	if (currentVelocity.x === Infinity) currentVelocity.x = 0;
-	if (currentVelocity.y === Infinity) currentVelocity.y = 0;
+	if (currentVelocity.x === 1e400) currentVelocity.x = 0;
+	if (currentVelocity.y === 1e400) currentVelocity.y = 0;
 	return currentVelocity;
 }
 // ../node_modules/.bun/framer-motion@13.5.1+ab9c01e4ccdf52df/node_modules/framer-motion/dist/es/gestures/drag/utils/constraints.mjs

@@ -1,4 +1,4 @@
-import { i as __toESM, t as __commonJSMin } from "../../_runtime.mjs";
+import { o as __toESM, t as __commonJSMin } from "../../_runtime.mjs";
 import { a as hide$2, c as shift$2, i as flip$2, l as size$2, o as limitShift$2, r as computePosition, s as offset$2, t as arrow$2 } from "./dom+[...].mjs";
 // ../node_modules/.bun/react@19.3.1/node_modules/react/cjs/react.production.js
 /**
@@ -162,7 +162,7 @@ var require_react_production = /* @__PURE__ */ __commonJSMin(((exports) => {
 	}
 	function lazyInitializer(payload) {
 		if (-1 === payload._status) {
-			var ctor = payload._result, thenable = ctor();
+			var thenable = (0, payload._result)();
 			thenable.then(function(moduleObject) {
 				if (0 === payload._status || -1 === payload._status) payload._status = 1, payload._result = moduleObject, void 0 === thenable.status && (thenable.status = "fulfilled", thenable.value = moduleObject);
 			}, function(error) {

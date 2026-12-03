@@ -1,0 +1,162 @@
+[
+  {
+    "email_num": 1,
+    "neurochemical": "DOPAMINE",
+    "neuro_goal": "Big promise, curiosity gap, future pacing",
+    "big_feeling": "Easy/Anybody",
+    "subject_a": "SNATCH your dating Easy/Anybody",
+    "subject_b": "The dating secret providers don't want you to know",
+    "subject_c": "[Easy/Anybody] Technical Reason proves this works",
+    "body": "Email 1 using DOPAMINE (Big promise, curiosity gap, future pacing) for dating.",
+    "tactics_used": [
+      "DOPAMINE",
+      "Easy/Anybody",
+      "snatch",
+      "Case Study/Testimonial"
+    ]
+  },
+  {
+    "email_num": 2,
+    "neurochemical": "OXYTOCIN",
+    "neuro_goal": "Personal vulnerable story, shared identity",
+    "big_feeling": "New/Only",
+    "subject_a": "CRUSH your dating New/Only",
+    "subject_b": "The dating secret they don't want you to know",
+    "subject_c": "[New/Only] Technical Reason proves this works",
+    "body": "Email 2 using OXYTOCIN (Personal vulnerable story, shared identity) for dating.",
+    "tactics_used": [
+      "OXYTOCIN",
+      "New/Only",
+      "crush",
+      "Data/Statistics"
+    ]
+  },
+  {
+    "email_num": 3,
+    "neurochemical": "SEROTONIN",
+    "neuro_goal": "Social proof, authority, exclusivity",
+    "big_feeling": "Big/Fast",
+    "subject_a": "SLASH your dating Big/Fast",
+    "subject_b": "The dating secret providers don't want you to know",
+    "subject_c": "[Big/Fast] Case Study/Testimonial proves this works",
+    "body": "Email 3 using SEROTONIN (Social proof, authority, exclusivity) for dating.",
+    "tactics_used": [
+      "SEROTONIN",
+      "Big/Fast",
+      "slash",
+      "Case Study/Testimonial"
+    ]
+  },
+  {
+    "email_num": 4,
+    "neurochemical": "ENDORPHIN",
+    "neuro_goal": "Pain removal, guarantee, ease",
+    "big_feeling": "Easy/Anybody",
+    "subject_a": "DOMINATE your dating Easy/Anybody",
+    "subject_b": "The dating secret providers don't want you to know",
+    "subject_c": "[Easy/Anybody] Data/Statistics proves this works",
+    "body": "Email 4 using ENDORPHIN (Pain removal, guarantee, ease) for dating.",
+    "tactics_used": [
+      "ENDORPHIN",
+      "Easy/Anybody",
+      "dominate",
+      "Case Study/Testimonial"
+    ]
+  },
+  {
+    "email_num": 5,
+    "neurochemical": "ADRENALINE",
+    "neuro_goal": "Urgency, scarcity, final call",
+    "big_feeling": "Big/Fast",
+    "subject_a": "SNATCH your dating Big/Fast",
+    "subject_b": "The dating secret experts don't want you to know",
+    "subject_c": "[Big/Fast] Data/Statistics proves this works",
+    "body": "Email 5 using ADRENALINE (Urgency, scarcity, final call) for dating.",
+    "tactics_used": [
+      "ADRENALINE",
+      "Big/Fast",
+      "snatch",
+      "Data/Statistics"
+    ]
+  },
+  {
+    "email_num": 6,
+    "neurochemical": "DOPAMINE",
+    "neuro_goal": "Big promise, curiosity gap, future pacing",
+    "big_feeling": "Safe/Predictable",
+    "subject_a": "SLASH your dating Safe/Predictable",
+    "subject_b": "The dating secret they don't want you to know",
+    "subject_c": "[Safe/Predictable] Data/Statistics proves this works",
+    "body": "Email 6 using DOPAMINE (Big promise, curiosity gap, future pacing) for dating.",
+    "tactics_used": [
+      "DOPAMINE",
+      "Safe/Predictable",
+      "slash",
+      "Technical Reason"
+    ]
+  },
+  {
+    "email_num": 7,
+    "neurochemical": "OXYTOCIN",
+    "neuro_goal": "Personal vulnerable story, shared identity",
+    "big_feeling": "New/Only",
+    "subject_a": "DOMINATE your dating New/Only",
+    "subject_b": "The dating secret providers don't want you to know",
+    "subject_c": "[New/Only] Data/Statistics proves this works",
+    "body": "Email 7 using OXYTOCIN (Personal vulnerable story, shared identity) for dating.",
+    "tactics_used": [
+      "OXYTOCIN",
+      "New/Only",
+      "dominate",
+      "Data/Statistics"
+    ]
+  },
+  {
+    "email_num": 8,
+    "neurochemical": "SEROTONIN",
+    "neuro_goal": "Social proof, authority, exclusivity",
+    "big_feeling": "Big/Fast",
+    "subject_a": "DOMINATE your dating Big/Fast",
+    "subject_b": "The dating secret providers don't want you to know",
+    "subject_c": "[Big/Fast] Technical Reason proves this works",
+    "body": "Email 8 using SEROTONIN (Social proof, authority, exclusivity) for dating.",
+    "tactics_used": [
+      "SEROTONIN",
+      "Big/Fast",
+      "dominate",
+      "Case Study/Testimonial"
+    ]
+  },
+  {
+    "email_num": 9,
+    "neurochemical": "ENDORPHIN",
+    "neuro_goal": "Pain removal, guarantee, ease",
+    "big_feeling": "Safe/Predictable",
+    "subject_a": "CRUSH your dating Safe/Predictable",
+    "subject_b": "The dating secret they don't want you to know",
+    "subject_c": "[Safe/Predictable] Technical Reason proves this works",
+    "body": "Email 9 using ENDORPHIN (Pain removal, guarantee, ease) for dating.",
+    "tactics_used": [
+      "ENDORPHIN",
+      "Safe/Predictable",
+      "crush",
+      "Data/Statistics"
+    ]
+  },
+  {
+    "email_num": 10,
+    "neurochemical": "ADRENALINE",
+    "neuro_goal": "Urgency, scarcity, final call",
+    "big_feeling": "Easy/Anybody",
+    "subject_a": "SKYROCKET your dating Easy/Anybody",
+    "subject_b": "The dating secret experts don't want you to know",
+    "subject_c": "[Easy/Anybody] Data/Statistics proves this works",
+    "body": "Email 10 using ADRENALINE (Urgency, scarcity, final call) for dating.",
+    "tactics_used": [
+      "ADRENALINE",
+      "Easy/Anybody",
+      "skyrocket",
+      "Technical Reason"
+    ]
+  }
+]

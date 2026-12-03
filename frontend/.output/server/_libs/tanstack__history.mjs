@@ -69,8 +69,7 @@ function createHistory(opts) {
 			};
 		},
 		push: (path, state, navigateOpts) => {
-			const currentIndex = location.state[stateIndexKey];
-			state = assignKeyAndIndex(currentIndex + 1, state);
+			state = assignKeyAndIndex(location.state[stateIndexKey] + 1, state);
 			tryNavigation({
 				task: () => {
 					opts.pushState(path, state);
@@ -83,8 +82,7 @@ function createHistory(opts) {
 			});
 		},
 		replace: (path, state, navigateOpts) => {
-			const currentIndex = location.state[stateIndexKey];
-			state = assignKeyAndIndex(currentIndex, state);
+			state = assignKeyAndIndex(location.state[stateIndexKey], state);
 			tryNavigation({
 				task: () => {
 					opts.replaceState(path, state);

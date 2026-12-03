@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""
+AI ICEBREAKER AGENT v2.0 — FIXED VERSION
+Fixes:
+  - Name extraction: "angelaknapp" → "Angela Knapp"
+  - State extraction: Conroe, TX → Texas (not Indiana)
+  - Offer routing: home services → HavenRenovate ($5) not RTO ($1.75)
+"""
+import os
+import re
+import csv
+import sys
+import json
+import time
+import logging
+import requests
+from pathlib import Path
+from datetime import datetime
+from typing import Optional, Dict, List
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CONFIGURATION
+# ─────────────────────────────────────────────────────────────────────────────
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "AIzaSyAeAPZDMR_vJgRj7rP20eMXRC4B-Z0Qaw4")
+GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+
+INPUT_DIR = Path("/opt/warmup/leads")
+OUTPUT_DIR = Path("/opt/warmup/leads/personalized")
+LOG_DIR = Path("/opt/warmup/logs")
+BATCH_SIZE = 50
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CPA OFFER REGISTRY — UPDATED with correct priorities
+# ─────────────────────────────────────────────────────────────────────────────
+
+OFFERS = {
+    "bathroom": {
+        "id": "31286",
+        "name": "HavenRenovate – Bathroom Renovations",
+        "payout": 5.00,
+        "type": "CPL",
+        "link": "https://afflat3e3.com/trk/lnk/5F080021-299A-4EE7-B683-2F78EE05EC43/?o=31286https://www.maxbounty.com/go/?id=31286&subid=icebreakerc=918277https://www.maxbounty.com/go/?id=31286&subid=icebreakera=711937https://www.maxbounty.com/go/?id=31286&subid=icebreakerk=EAE8CB6968C787F84DA4BB06A9AFEFAChttps://www.maxbounty.com/go/?id=31286&subid=icebreakerl=36378",
+        "keywords": ["bathroom", "remodel", "renovation", "shower", "bathtub", "tile", "home", "lease", "rent"],
+    },
+    "windows": {
+        "id": "31287",
+        "name": "HavenRenovate – Window Services",
+        "payout": 5.00,
+        "type": "CPL",
+        "link": "https://www.maxbounty.com/go/?id=31287&subid=icebreaker",
+        "keywords": ["window", "glass", "draft", "insulation", "double pane", "replacement"],
+    },
+    "homerepair": {
+        "id": "22647",
+        "name": "HomeFix.Expert – Home Repair",
+        "payout": 31.50,
+        "type": "CPL",
+        "link": "https://www.maxbounty.com/go/?id=22647&subid=icebreaker",
+        "keywords": ["repair", "fix", "broken", "plumbing", "electrical", "hvac", "roof"],
+    },
+    "rto": {
+        "id": "23544",
+        "name": "RTO Authority",
+        "payout": 1.75,
+        "type": "SOI",
+        "link": "https://www.maxbounty.com/go/?id=23544&subid=icebreaker",
+        "keywords": ["rent to own", "lease to own", "rent-to-own", "lease-to-own"],
+    },
+}
+
+DEFAULT_OFFER = "bathroom"  # Changed from "rto" to "bathroom"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# IMPROVED NAME EXTRACTION
+# ─────────────────────────────────────────────────────────────────────────────
+
+def extract_name_from_email(email: str) -> Optional[str]:
+    """Extract and properly format name from email prefix."""
+    prefix = email.split("@")[0].lower()
+    
+    # Skip generic prefixes
+    generic = {"info", "contact", "admin", "support", "hello", "help", "sales", 
+               "noreply", "no-reply", "mail", "email", "team", "office", 
+               "service", "sample", "test", "demo", "user", "account"}
+    if prefix in generic:
+        return None
+    
+    # Remove trailing numbers
+    prefix = re.sub(r"\d+$", "", prefix)
+    
+    # Split by common separators
+    parts = re.split(r"[._\-+]+", prefix)
+    if not parts:
+        return None
+    
+    # Try to split camelCase (e.g., "angelaknapp" → "Angela Knapp")
+    first_part = parts[0]
+    
+    # Check if it looks like a full name without separator (e.g., "angelaknapp")
+    # This pattern detects lowercase letter followed by uppercase or end of word
+    if len(first_part) > 6 and first_part.islower():
+        # Try to find where first name ends (common patterns)
+        # "angela" is 6 chars, "knapp" is 5 chars
+        common_names = ["angela", "john", "james", "robert", "michael", "william", 
+                        "david", "joseph", "thomas", "charles", "chris", "daniel",
+                        "matthew", "anthony", "donald", "mark", "paul", "steven",
+                        "andrew", "kenneth", "joshua", "kevin", "brian", "george",
+                        "mary", "patricia", "jennifer", "linda", "elizabeth", "barbara",
+                        "susan", "jessica", "sarah", "karen", "lisa", "nancy", "betty",
+                        "helen", "sandra", "donna", "carol", "ruth", "sharon", "michelle",
+                        "laura", "sarah", "kimberly", "deborah", "amanda"]
+        
+        for name in common_names:
+            if first_part.startswith(name):
+                remaining = first_part[len(name):]
+                if remaining and remaining[0].isalpha():
+                    formatted = name.capitalize() + " " + remaining.capitalize()
+                    return formatted
+    
+    # Simple case: first part is a single name
+    if len(first_part) >= 2 and first_part.isalpha():
+        return first_part.capitalize()
+    
+    return None
+
+# ─────────────────────────────────────────────────────────────────────────────
+# IMPROVED GEO EXTRACTION
+# ─────────────────────────────────────────────────────────────────────────────
+
+US_STATE_ABBR = {"al","ak","az","ar","ca","co","ct","de","fl","ga","hi","id","il","in",
+                 "ia","ks","ky","la","me","md","ma","mi","mn","ms","mo","mt","ne","nv",
+                 "nh","nj","nm","ny","nc","nd","oh","ok","or","pa","ri","sc","sd","tn",
+                 "tx","ut","vt","va","wa","wv","wi","wy","dc"}
+
+ABBR_TO_STATE = {
+    "tx": "Texas", "ca": "California", "fl": "Florida", "ny": "New York",
+    "il": "Illinois", "pa": "Pennsylvania", "oh": "Ohio", "ga": "Georgia",
+    "nc": "North Carolina", "mi": "Michigan", "nj": "New Jersey", "va": "Virginia",
+    "wa": "Washington", "az": "Arizona", "ma": "Massachusetts", "tn": "Tennessee",
+    "in": "Indiana", "mo": "Missouri", "md": "Maryland", "wi": "Wisconsin",
+    "co": "Colorado", "mn": "Minnesota", "sc": "South Carolina", "al": "Alabama",
+    "la": "Louisiana", "ky": "Kentucky", "or": "Oregon", "ok": "Oklahoma",
+    "ct": "Connecticut", "ia": "Iowa", "ms": "Mississippi", "ar": "Arkansas",
+    "ut": "Utah", "nv": "Nevada", "nm": "New Mexico", "ne": "Nebraska",
+    "id": "Idaho", "me": "Maine", "nh": "New Hampshire", "hi": "Hawaii",
+    "ri": "Rhode Island", "mt": "Montana", "de": "Delaware", "sd": "South Dakota",
+    "nd": "North Dakota", "ak": "Alaska", "vt": "Vermont", "wy": "Wyoming",
+    "dc": "Washington DC"
+}
+
+def extract_geo_from_url_and_title(url: str, title: str) -> Dict:
+    """Extract city and state from URL and title."""
+    result = {"city": None, "state": None, "state_abbr": None}
+    combined = f"{url} {title}".lower()
+    
+    # Pattern 1: city-state in URL slug (e.g., "conroe-tx")
+    slug_pattern = re.compile(r"(?:in-|/)([a-z][a-z-]+?)-(" + "|".join(US_STATE_ABBR) + r")\b")
+    m = slug_pattern.search(combined)
+    if m:
+        city_raw = m.group(1).replace("-", " ").title()
+        state_abbr = m.group(2).upper()
+        result["city"] = city_raw
+        result["state_abbr"] = state_abbr
+        result["state"] = ABBR_TO_STATE.get(state_abbr.lower(), state_abbr)
+        return result
+    
+    # Pattern 2: "in Houston TX" in title
+    title_pattern = re.compile(r"\bin\s+([A-Z][a-zA-Z\s]{2,20}?)\s*,?\s*(" + "|".join(s.upper() for s in US_STATE_ABBR) + r")\b", re.IGNORECASE)
+    m = title_pattern.search(f"{url} {title}")
+    if m:
+        city_raw = m.group(1).strip().title()
+        state_abbr = m.group(2).upper()
+        result["city"] = city_raw
+        result["state_abbr"] = state_abbr
+        result["state"] = ABBR_TO_STATE.get(state_abbr.lower(), state_abbr)
+        return result
+    
+    # Pattern 3: bare city
+    bare_city = re.compile(r"\bin\s+([A-Z][a-z]+(?: [A-Z][a-z]+)?)\b", re.IGNORECASE)
+    m = bare_city.search(f"{url} {title}")
+    if m:
+        candidate = m.group(1).strip().title()
+        skip_words = {"the", "a", "an", "your", "our", "my", "this", "that", "texas", "florida", "california"}
+        if candidate.lower() not in skip_words and len(candidate) > 2:
+            result["city"] = candidate
+    return result
+
+def detect_country(url: str, url_country: str) -> str:
+    if url_country:
+        c = url_country.strip().lower()
+        if c in ("united states", "us", "usa"):
+            return "US"
+        if c in ("canada", "ca"):
+            return "CA"
+    tld_match = re.search(r"\.([a-z]{2,3})(?:/|$)", url.lower())
+    if tld_match:
+        tld = tld_match.group(1)
+        if tld == "ca":
+            return "CA"
+    return "US"
+
+def extract_intent(title: str, url: str, keyword: str) -> Dict:
+    combined = f"{title} {url} {keyword}".lower()
+    
+    # Prioritize home services (bathroom, windows, repair) over RTO
+    if any(w in combined for w in ["bathroom", "bath", "shower", "tub", "tile", "remodel", "renovation"]):
+        return {"primary_intent": "bathroom renovation", "suggested_offer": "bathroom", "urgency": "high"}
+    if any(w in combined for w in ["window", "glass", "draft", "insulation", "replacement"]):
+        return {"primary_intent": "window replacement", "suggested_offer": "windows", "urgency": "high"}
+    if any(w in combined for w in ["repair", "fix", "broken", "plumbing", "electrical", "hvac", "roof"]):
+        return {"primary_intent": "home repair", "suggested_offer": "homerepair", "urgency": "medium"}
+    if any(w in combined for w in ["lease to own", "rent to own", "lease-to-own", "rent-to-own"]):
+        return {"primary_intent": "lease-to-own homes", "suggested_offer": "rto", "urgency": "high"}
+    
+    return {"primary_intent": "home services", "suggested_offer": "bathroom", "urgency": "medium"}
+
+def score_lead(name, city, state, intent_data, country, email) -> int:
+    score = 0
+    if country == "US":
+        score += 20
+    if name:
+        score += 20
+    if city:
+        score += 20
+    if state:
+        score += 10
+    if intent_data.get("urgency") == "high":
+        score += 20
+    elif intent_data.get("urgency") == "medium":
+        score += 10
+    domain = email.split("@")[-1].lower() if "@" in email else ""
+    if domain in ("gmail.com", "yahoo.com", "hotmail.com", "outlook.com"):
+        score += 10
+    return min(score, 100)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# GEMINI PROMPT (Improved for better icebreakers)
+# ─────────────────────────────────────────────────────────────────────────────
+
+SYSTEM_PROMPT = """You are a Fortune 500 cold email copywriter.
+
+Follow this 4-line structure exactly:
+
+Line 1: SPECIFIC TRIGGER (why now, not generic greeting)
+Line 2: PROBLEM they likely face (one sentence)
+Line 3: SOCIAL PROOF + SPECIFIC RESULT (company name + numbers)
+Line 4: SOFT CTA (question format, under 6 words)
+
+RULES:
+- Never say "our company", "our offer", "we provide"
+- Use hedging language: "Looks like…", "Seems like…", "Might be…"
+- One sentence per line (max 12 words per line)
+- Never show raw URLs – use button text like "See how →"
+- Keep total under 100 words
+- Ask a question for the CTA
+
+Example:
+
+Saw you specialize in bathroom renovation.
+
+Most contractors struggle to find ready-to-buy clients without wasting time.
+
+We helped Texas Renovation fill their calendar with 12 leads in 30 days.
+
+Worth a quick look?
+"""
+# ─────────────────────────────────────────────────────────────────────────────
+# MAIN PROCESSING
+# ─────────────────────────────────────────────────────────────────────────────
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+log = logging.getLogger("icebreaker")
+
+def process_leads(input_path: Path, forced_offer: Optional[str] = None, debug: bool = False) -> Path:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    output_path = OUTPUT_DIR / f"personalized_{timestamp}.csv"
+    
+    with open(input_path, newline="", encoding="utf-8", errors="replace") as f:
+        reader = csv.DictReader(f)
+        rows = list(reader)
+    
+    log.info(f"Read {len(rows)} leads from {input_path}")
+    
+    processed = []
+    for row in rows:
+        email = (row.get("email") or row.get("Email") or row.get("Item") or "").strip().lower()
+        url = (row.get("url") or row.get("Url") or row.get("URL") or "").strip()
+        title = (row.get("title") or row.get("Title") or "").strip()
+        keyword = (row.get("keyword") or row.get("Keyword") or "").strip()
+        url_country = (row.get("Url Country") or row.get("Country") or "").strip()
+        
+        if not email or "@" not in email:
+            continue
+        
+        country = detect_country(url, url_country)
+        if country != "US":
+            continue
+        
+        name = extract_name_from_email(email)
+        geo = extract_geo_from_url_and_title(url, title)
+        intent = extract_intent(title, url, keyword)
+        lead_score = score_lead(name, geo["city"], geo["state"], intent, country, email)
+        
+        processed.append({
+            "id": len(processed),
+            "email": email,
+            "name": name or "",
+            "city": geo["city"] or "",
+            "state": geo["state"] or "",
+            "topic": intent["primary_intent"],
+            "urgency": intent["urgency"],
+            "suggested_offer": intent["suggested_offer"],
+            "lead_score": lead_score,
+            "keyword": keyword,
+            "source_url": url,
+        })
+    
+    log.info(f"Valid US leads: {len(processed)}")
+    
+    if not processed:
+        log.error("No valid leads")
+        return output_path
+    
+    # Batch and generate
+    batches = [processed[i:i+BATCH_SIZE] for i in range(0, len(processed), BATCH_SIZE)]
+    all_outputs = []
+    
+    for batch in batches:
+        gemini_batch = [{"id": l["id"], "name": l["name"], "city": l["city"], 
+                         "topic": l["topic"]} for l in batch]
+        outputs = generate_icebreakers(gemini_batch, debug)
+        all_outputs.extend(outputs)
+        time.sleep(4)
+    
+    # Assemble output
+    output_rows = []
+    for lead, ai in zip(processed, all_outputs):
+        offer = OFFERS.get(lead["suggested_offer"], OFFERS["bathroom"])
+        
+        ice = ai.get("icebreaker", f"Hey {lead['name'] or 'there'}, saw you were looking at {lead['topic']}.")
+        if lead["city"] and lead["city"] not in ice:
+            ice = ice.replace(lead["topic"], f"{lead['topic']} in {lead['city']}")
+        
+        body = f"""{ice}
+
+{ai.get('hook', 'Most people overpay and never know there is a better option.')}
+
+{ai.get('bridge', 'Found a way to get a free quote without the usual hassle.')}
+
+{ai.get('cta', 'Worth 60 seconds?')} → {offer['link']}
+"""
+        
+        output_rows.append({
+            "email": lead["email"],
+            "first_name": lead["name"],
+            "city": lead["city"],
+            "state": lead["state"],
+            "lead_score": lead["lead_score"],
+            "subject_a": ai.get("subject_a", ""),
+            "subject_b": ai.get("subject_b", ""),
+            "email_body": body,
+            "offer_id": offer["id"],
+            "offer_name": offer["name"],
+            "affiliate_link": offer["link"],
+            "keyword": lead["keyword"],
+            "source_url": lead["source_url"],
+            "processed_at": datetime.now().isoformat(),
+        })
+    
+    with open(output_path, "w", newline="", encoding="utf-8") as f:
+        if output_rows:
+            writer = csv.DictWriter(f, fieldnames=output_rows[0].keys())
+            writer.writeheader()
+            writer.writerows(output_rows)
+    
+    high = sum(1 for r in output_rows if r["lead_score"] >= 70)
+    mid = sum(1 for r in output_rows if 40 <= r["lead_score"] < 70)
+    low = sum(1 for r in output_rows if r["lead_score"] < 40)
+    
+    log.info("=" * 60)
+    log.info("ICEBREAKER AGENT COMPLETE")
+    log.info(f"  Output: {output_path}")
+    log.info(f"  High score (70+): {high}")
+    log.info(f"  Mid score (40-69): {mid}")
+    log.info(f"  Low score (<40): {low}")
+    log.info("=" * 60)
+    
+    return output_path
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        print("Usage: python3 icebreaker_agent.py <input_csv> [--debug]")
+        sys.exit(1)
+    
+    input_path = Path(sys.argv[1])
+    debug = "--debug" in sys.argv
+    
+    output = process_leads(input_path, None, debug)
+    print(f"\n✅ Done! Output: {output}")

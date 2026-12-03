@@ -1,0 +1,1311 @@
+from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.middleware.cors import CORSMiddleware
+import uvicorn, os, uuid, csv, threading, logging, base64, time, glob, subprocess
+from pocketbase import PocketBase
+
+APP_VERSION = "2026-09-21-v11.0-senders"
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+log = logging.getLogger("income_engine")
+
+# Secure Environment Variables
+POCKETBASE_URL = os.environ.get("POCKETBASE_URL", "http://107.173.41.13:8090")
+POCKETBASE_EMAIL = os.environ.get("POCKETBASE_EMAIL")
+POCKETBASE_PASSWORD = os.environ.get("POCKETBASE_PASSWORD")
+
+app = FastAPI()
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+
+pb = PocketBase(POCKETBASE_URL)
+try:
+    if POCKETBASE_EMAIL and POCKETBASE_PASSWORD:
+        pb.admins.auth_with_password(POCKETBASE_EMAIL, POCKETBASE_PASSWORD)
+except Exception as e:
+    log.warning("PB auth: %s", e)
+
+ANGLES = {
+    "B2B Agency": ("book qualified strategy calls", "unpredictable referrals and feast-or-famine lead flow"),
+    "CPA": ("get a free, transparent quote", "being overcharged for the same work"),
+    "Local Lead Gen": ("get a fast, free service quote", "unreliable contractors"),
+    "AI Services": ("book a short demo", "manual repetitive tasks"),
+    "Affiliate": ("try the recommended tool", "inefficient workflows"),
+}
+
+def clean_text(s):
+    if not s:
+        return s
+    for a, b in [("\u2011", "-"), ("\u2019", "'"), ("\u2018", "'"), ("\u201c", '"'), ("\u201d", '"'), ("\u2013", "-"), ("\u2014", "-"), ("\u2026", "...")]:
+        s = s.replace(a, b)
+    try:
+        s = s.encode('windows-1252').decode('utf-8')
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        pass
+    return s
+
+def _fb_pair(sn, name, url, goal, pain):
+    if url:
+        social = "someone with a site like " + url + " used our system to " + goal + " and saw results."
+    else:
+        social = "a team much like yours used our system to " + goal + " and saw results."
+    if sn == 1:
+        return ("Quick question for " + name, "Hi " + name + ", I came across your business and thought of you.\nMost teams we talk to struggle with " + pain + ".\nWe built a simple way to " + goal + " without the usual runaround.\nWorth a 60-second chat this week? -> [link]")
+    if sn == 2:
+        return ("social proof", "Hi " + name + ", " + social + " -> [link]")
+    if sn == 3:
+        return ("objection", "Hi " + name + ", worried about " + pain + "? Fair. Our process is transparent and no-pressure. -> [link]")
+    if sn == 4:
+        return ("urgency", "Hi " + name + ", slots to " + goal + " are filling fast this week. Good time to act. -> [link]")
+    if sn == 5:
+        return ("new angle", "Hi " + name + ", beyond " + goal + ", the long-term peace of mind is the real win. -> [link]")
+    if sn == 6:
+        return ("direct", "Hi " + name + ", simple question: ready to " + goal + "? I can start today. -> [link]")
+    return ("breakup", "Hi " + name + ", I don't want to keep reaching out if timing is wrong. Should I close your file? -> [link]")
+
+def _polish(allr, env):
+    goal, pain = ANGLES.get(env.get("BUSINESS_MODEL", "CPA"), ANGLES["CPA"])
+    days = {1: 1, 2: 3, 3: 5, 4: 7, 5: 10, 6: 13, 7: 15}
+    bn = env.get("BUSINESS_NAME", "SunFrost LLC")
+    ba = env.get("BUSINESS_ADDRESS", "123 Solar St, Austin TX 78701")
+    bu = env.get("UNSUB_URL", "https://sunfrost.com/unsub")
+    footer = "\n---\n" + bn + "\n" + ba + "\nYou're receiving this because you may benefit from our offer. Opt out any time: " + bu
+    meta = {}
+    bysn = {}
+    for r in allr:
+        em = (r.get("email") or "").strip().lower()
+        if not em:
+            continue
+        m = meta.setdefault(em, {"name": "", "url": ""})
+        if not m["name"]:
+            m["name"] = (r.get("first_name") or "").strip()
+        if not m["url"]:
+            m["url"] = (r.get("source_url") or "").strip()
+        try:
+            sn = int(r.get("sequence_number") or 1)
+        except Exception:
+            sn = 1
+        r["sequence_number"] = sn
+        bysn.setdefault(em, {}).setdefault(sn, r)
+    out = []
+    for em, m in meta.items():
+        name = m["name"] or em.split("@")[0].replace(".", " ").replace("_", " ").title()
+        url = m["url"]
+        d = bysn.get(em, {})
+        for sn in range(1, 8):
+            subj, body = _fb_pair(sn, name, url, goal, pain)
+            r = d.get(sn)
+            if r is None:
+                r = {"email": em, "first_name": name, "subject_a": subj, "subject_b": "", "email_body": body + footer, "sequence_number": sn, "send_day": days[sn], "source_url": url, "footer_identity_source": "offer", "send_ready": True}
+                out.append(r)
+                continue
+            r["subject_a"] = clean_text(r.get("subject_a") or "")
+            r["subject_b"] = clean_text(r.get("subject_b") or "")
+            r["email_body"] = clean_text(r.get("email_body") or "")
+            core = r["email_body"].split("---")[0].strip()
+            need = 40 if sn == 1 else 20
+            bad = len(core) < need or "site like  " in r["email_body"] or "site like used" in r["email_body"]
+            if bad:
+                r["email_body"] = body + footer
+            elif "---" not in r["email_body"]:
+                r["email_body"] = r["email_body"] + footer
+            if not r["subject_a"]:
+                r["subject_a"] = subj
+            r["send_day"] = days[sn]
+            r["footer_identity_source"] = "offer"
+            r["send_ready"] = True
+            r.setdefault("subject_b", "")
+            r.setdefault("source_url", url)
+            r["first_name"] = name
+            out.append(r)
+    out.sort(key=lambda x: (x["email"], x["sequence_number"]))
+    return out
+
+def _email_col(rows):
+    if not rows:
+        return None
+    best = None
+    bestscore = 0
+    for c in rows[0].keys():
+        score = sum(1 for r in rows[:50] if '@' in (r.get(c) or ''))
+        if score > bestscore:
+            best = c
+            bestscore = score
+    return best if bestscore >= 1 else None
+
+@app.get("/")
+def health():
+    return {"status": "ok", "version": APP_VERSION}
+
+@app.post("/api/upload")
+async def upload(file: UploadFile = File(...)):
+    fid = str(uuid.uuid4())
+    fp = "/tmp/" + fid + ".csv"
+    with open(fp, "wb") as f:
+        f.write(await file.read())
+    with open(fp, 'r', encoding='utf-8', errors='replace') as f:
+        rows = list(csv.reader(f))
+    rec = pb.collection('files').create({"tenant": "t1", "filename": file.filename, "file_path": fp, "status": "uploaded", "row_count": len(rows) - 1})
+    return {"file_id": rec.id, "row_count": len(rows) - 1}
+
+@app.post("/api/upload-json")
+async def upload_json(p: dict):
+    d = p.get("data") or ""
+    if not d:
+        raise HTTPException(400, "No data")
+    try:
+        content = base64.b64decode(d)
+    except Exception:
+        raise HTTPException(400, "Bad base64")
+    fid = str(uuid.uuid4())
+    fp = "/tmp/" + fid + ".csv"
+    with open(fp, "wb") as f:
+        f.write(content)
+    with open(fp, 'r', encoding='utf-8', errors='replace') as f:
+        rows = list(csv.reader(f))
+    rec = pb.collection("files").create({"tenant": "t1", "filename": p.get("filename", "u.csv"), "file_path": fp, "status": "uploaded", "row_count": len(rows) - 1})
+    log.info("[UPLOAD-JSON] %s -> %s", p.get("filename"), rec.id)
+    return {"file_id": rec.id, "row_count": len(rows) - 1}
+
+@app.post("/api/merge")
+async def merge(b: dict):
+    try:
+        e = pb.collection("files").get_one(b["extracted_file_id"])
+        v = pb.collection("files").get_one(b["validated_file_id"])
+        with open(e.file_path, newline='', encoding='utf-8-sig', errors='replace') as f:
+            erows = list(csv.DictReader(f))
+        with open(v.file_path, newline='', encoding='utf-8-sig', errors='replace') as f:
+            vrows = list(csv.DictReader(f))
+        ec = _email_col(erows)
+        vc = _email_col(vrows)
+        if not ec or not vc:
+            raise Exception("could not find an email column in one of the files")
+        vset = {(r.get(vc) or '').strip().lower() for r in vrows}
+        mrows = [r for r in erows if (r.get(ec) or '').strip().lower() in vset]
+        if not mrows:
+            raise Exception("zero matched emails between the two files")
+        nid = str(uuid.uuid4())
+        nfp = "/tmp/" + nid + ".csv"
+        with open(nfp, 'w', newline='', encoding='utf-8') as f:
+            w = csv.DictWriter(f, fieldnames=list(erows[0].keys()))
+            w.writeheader()
+            w.writerows(mrows)
+        nr = pb.collection("files").create({"tenant": "t1", "filename": "merged.csv", "file_path": nfp, "status": "merged", "row_count": len(mrows)})
+        log.info("[MERGE] matched=%s -> %s", len(mrows), nr.id)
+        return {"success": True, "file_id": nr.id, "matched": len(mrows), "unmatched": len(vrows) - len(mrows)}
+    except Exception as ex:
+        log.exception("[MERGE] failed")
+        raise HTTPException(500, "Merge failed: " + str(ex))
+
+def _run_bg(jid, fp, tenant, oid):
+    try:
+        pb.collection('jobs').update(jid, {"status": "processing", "progress": 5, "current_step": "Preparing leads"})
+        with open(fp, newline='', encoding='utf-8-sig', errors='replace') as f:
+            frows = list(csv.DictReader(f))
+        if not frows:
+            raise Exception("No leads found in file")
+        ec = _email_col(frows)
+        if not ec:
+            raise Exception("No email column found in file")
+        url_col = None
+        for c in frows[0].keys():
+            lc = c.lower()
+            if 'url' in lc or 'website' in lc or 'link' in lc:
+                url_col = c
+                break
+        if not url_col:
+            for c in frows[0].keys():
+                if c == ec:
+                    continue
+                if sum(1 for r in frows[:25] if (r.get(c) or '').strip().lower().startswith('http')) >= 1:
+                    url_col = c
+                    break
+        prep = []
+        for r in frows:
+            d = dict(r)
+            d['email'] = (r.get(ec) or '').strip()
+            d['url'] = (r.get(url_col) or '').strip() if url_col else ''
+            prep.append(d)
+        ppath = "/tmp/" + jid + "_prepared.csv"
+        extra = [k for k in prep[0].keys() if k not in ('email', 'url', ec, url_col)]
+        with open(ppath, 'w', newline='', encoding='utf-8') as f:
+            w = csv.DictWriter(f, fieldnames=['email', 'url'] + extra, extrasaction='ignore')
+            w.writeheader()
+            w.writerows(prep)
+        pb.collection('jobs').update(jid, {"progress": 20, "current_step": "Icebreaker"})
+        env = os.environ.copy()
+        if oid:
+            try:
+                o = pb.collection('offers').get_one(oid)
+                for k in ['business_name', 'business_address', 'unsub_url', 'business_model']:
+                    v = getattr(o, k, None)
+                    if v:
+                        env[k.upper()] = str(v)
+            except Exception as oe:
+                log.warning("offer env: %s", oe)
+        t0 = time.time()
+        r1 = subprocess.run(["python3", "./agents/icebreaker_fixed.py", ppath], cwd=".", env=env, capture_output=True, text=True)
+        log.info("[ICE] rc=%s err=%s", r1.returncode, (r1.stderr or '')[-300:])
+        cands = [p for p in glob.glob("./agents/leads/personalized/*.csv") if os.path.getctime(p) >= t0 - 2]
+        pc = max(cands, key=os.path.getctime) if cands else None
+        if not pc:
+            raise Exception("Icebreaker produced no output: " + (r1.stderr or '')[-300:])
+        with open(pc, newline='', encoding='utf-8-sig', errors='replace') as f:
+            erows = list(csv.DictReader(f))
+        if not erows:
+            raise Exception("Icebreaker output empty")
+        for r in erows:
+            r["sequence_number"] = 1
+            r["send_day"] = 1
+        allr = list(erows)
+        pb.collection('jobs').update(jid, {"progress": 50, "current_step": "Sequences"})
+        t1 = time.time()
+        r2 = subprocess.run(["python3", "./agents/sequences_agent.py", pc], cwd=".", env=env, capture_output=True, text=True)
+        log.info("[SEQ] rc=%s err=%s", r2.returncode, (r2.stderr or '')[-300:])
+        scands = [p for p in glob.glob("./agents/leads/sequences/*.csv") if os.path.getctime(p) >= t1 - 2]
+        if scands:
+            sc = max(scands, key=os.path.getctime)
+            with open(sc, newline='', encoding='utf-8-sig', errors='replace') as f:
+                allr.extend(list(csv.DictReader(f)))
+        pb.collection('jobs').update(jid, {"progress": 85, "current_step": "Polishing"})
+        allr = _polish(allr, env)
+        log.info("[POLISH] %s emails ready", len(allr))
+        pb.collection('results').create({"tenant": tenant, "job": jid, "data": allr, "status": "completed"})
+        pb.collection('jobs').update(jid, {"status": "complete", "progress": 100, "current_step": "Done - " + str(len(allr)) + " emails"})
+    except Exception as e:
+        log.exception("[JOB] failed")
+        try:
+            pb.collection('jobs').update(jid, {"status": "failed", "progress": 0, "current_step": str(e)[:300]})
+        except Exception:
+            pass
+
+@app.post("/api/process/{fid}")
+async def process(fid: str, offer_id: str = None):
+    fr = pb.collection('files').get_one(fid)
+    if not offer_id:
+        try:
+            recent = pb.collection('offers').get_list(1, 200)
+            for it in reversed(recent.items):
+                if getattr(it, 'business_name', None) and getattr(it, 'business_address', None) and getattr(it, 'unsub_url', None):
+                    offer_id = it.id
+                    break
+        except Exception:
+            pass
+    j = pb.collection('jobs').create({"tenant": getattr(fr, 'tenant', 't1'), "file": fid, "status": "queued", "progress": 0, "current_step": "Queued"})
+    threading.Thread(target=_run_bg, args=(j.id, fr.file_path, getattr(fr, 'tenant', 't1'), offer_id), daemon=True).start()
+    return {"job_id": j.id, "status": "queued"}
+
+@app.post("/api/process")
+async def process_body(body: dict, file_id: str = None, offer_id: str = None):
+    fid = body.get("file_id") or body.get("fileId") or body.get("file") or body.get("merged_file_id") or body.get("mergedFileId") or file_id
+    if not fid:
+        vals = [v for v in body.values() if isinstance(v, str) and 10 <= len(v) <= 20]
+        if vals:
+            fid = vals[0]
+    oid = body.get("offer_id") or body.get("offerId") or offer_id
+    if not fid:
+        raise HTTPException(400, "file_id required in body")
+    return await process(fid, oid)
+
+@app.get("/api/status/{jid}")
+async def status(jid: str):
+    j = pb.collection('jobs').get_one(jid)
+    return {"status": j.status, "progress": j.progress, "current_step": getattr(j, 'current_step', '')}
+
+@app.get("/api/results/{jid}")
+async def results(jid: str):
+    r = pb.collection('results').get_list(1, 1, {"filter": 'job="' + jid + '"'})
+    if r.total_items == 0:
+        raise HTTPException(404, "No results")
+    return r.items[0].data
+
+@app.get("/api/download/{jid}")
+async def download(jid: str):
+    j = pb.collection('jobs').get_one(jid)
+    if j.status != "complete":
+        raise HTTPException(400, "Not complete")
+    r = pb.collection('results').get_list(1, 1, {"filter": 'job="' + jid + '"'})
+    rows = r.items[0].data
+    fp = "/tmp/" + jid + ".csv"
+    fieldnames = []
+    for row in rows:
+        for k in row.keys():
+            if k not in fieldnames:
+                fieldnames.append(k)
+    with open(fp, 'w', newline='', encoding='utf-8') as f:
+        w = csv.DictWriter(f, fieldnames=fieldnames, restval="")
+        w.writeheader()
+        w.writerows(rows)
+    return FileResponse(fp, filename="results.csv", media_type="text/csv")
+
+@app.get("/api/offers")
+async def get_offers():
+    try:
+        pbl = PocketBase(POCKETBASE_URL)
+        pbl.admins.auth_with_password(POCKETBASE_EMAIL, POCKETBASE_PASSWORD)
+        res = pbl.collection("offers").get_list(1, 100)
+        items = []
+        for it in res.items:
+            items.append({"id": it.id, "name": getattr(it, 'name', ''), "business_name": getattr(it, 'business_name', ''), "business_model": getattr(it, 'business_model', 'CPA')})
+        return {"items": items}
+    except Exception as e:
+        return {"items": [], "error": str(e)}
+
+@app.post("/api/offers")
+async def create_offer(o: dict):
+    pbl = PocketBase(POCKETBASE_URL)
+    pbl.admins.auth_with_password(POCKETBASE_EMAIL, POCKETBASE_PASSWORD)
+    return pbl.collection("offers").create({"name": o.get("name"), "url": o.get("url", ""), "payout": o.get("payout", 0), "industry": o.get("industry", ""), "business_name": o.get("business_name", ""), "business_address": o.get("business_address", ""), "unsub_url": o.get("unsub_url", ""), "business_model": o.get("business_model", "CPA"), "mode": o.get("mode", "autopilot")})
+
+# ================= v11 SEND ENGINE (slice 1: senders) =================
+import smtplib
+import hashlib
+import base64 as _b64
+
+def _fernet():
+    from cryptography.fernet import Fernet
+    key = hashlib.sha256((POCKETBASE_PASSWORD or "ink").encode()).digest()
+    return Fernet(_b64.urlsafe_b64encode(key))
+
+def _enc(pw):
+    try: return _fernet().encrypt(pw.encode()).decode()
+    except Exception: return ""
+
+def _dec(pw):
+    try: return _fernet().decrypt(pw.encode()).decode()
+    except Exception: return ""
+
+@app.get("/api/sendping")
+def sendping():
+    return {"ok": True, "slice": "senders-1"}
+
+@app.post("/api/senders")
+async def add_sender(s: dict):
+    try:
+        rec = pb.collection("senders").create({
+            "label": s.get("label", "sender"),
+            "host": s.get("host", ""),
+            "port": int(s.get("port", 587)),
+            "username": s.get("username", ""),
+            "password_enc": _enc(s.get("password", "")),
+            "from_email": s.get("from_email", ""),
+            "from_name": s.get("from_name", ""),
+            "daily_cap": int(s.get("daily_cap", 50)),
+            "status": "untested",
+            "last_test": "",
+        })
+        return {"ok": True, "id": rec.id}
+    except Exception as e:
+        raise HTTPException(500, "sender create failed: " + str(e))
+
+@app.get("/api/senders")
+async def list_senders():
+    try:
+        r = pb.collection("senders").get_list(1, 100)
+        out = []
+        for it in r.items:
+            out.append({"id": it.id, "label": getattr(it, "label", ""), "host": getattr(it, "host", ""),
+            "port": getattr(it, "port", 587), "from_email": getattr(it, "from_email", ""),
+            "from_name": getattr(it, "from_name", ""), "daily_cap": getattr(it, "daily_cap", 50),
+            "status": getattr(it, "status", ""), "last_test": getattr(it, "last_test", "")})
+        return {"items": out}
+    except Exception as e:
+        return {"items": [], "error": str(e)}
+
+@app.post("/api/senders/{sid}/test")
+async def test_sender(sid: str):
+    try:
+        rec = pb.collection("senders").get_one(sid)
+        pw = _dec(getattr(rec, "password_enc", ""))
+        err = ""
+        ok = False
+        try:
+            with smtplib.SMTP(getattr(rec, "host", ""), int(getattr(rec, "port", 587)), timeout=20) as srv:
+                srv.ehlo()
+                try:
+                    srv.starttls(); srv.ehlo()
+                except Exception:
+                    pass
+                srv.login(getattr(rec, "username", ""), pw)
+                ok = True
+        except Exception as e:
+            err = str(e)[:200]
+        import datetime as _dt
+        stamp = _dt.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        pb.collection("senders").update(sid, {"status": "ok" if ok else "fail", "last_test": stamp + (" | " + err if err else "")})
+        return {"ok": ok, "error": err}
+    except Exception as e:
+        raise HTTPException(500, "test failed: " + str(e))
+
+@app.delete("/api/senders/{sid}")
+async def del_sender(sid: str):
+    try:
+        pb.collection("senders").delete(sid)
+        return {"ok": True}
+    except Exception as e:
+        raise HTTPException(500, str(e))
+
+@app.post("/api/suppressions")
+async def add_suppression(s: dict):
+    try:
+        em = (s.get("email") or "").strip().lower()
+        if not em:
+            raise HTTPException(400, "email required")
+        r = pb.collection("suppressions").get_list(1, 1, {"filter": 'email="' + em + '"'})
+        if r.total_items == 0:
+            pb.collection("suppressions").create({"email": em, "reason": s.get("reason", "manual"), "added_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+        return {"ok": True}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(500, str(e))
+
+@app.get("/api/unsubscribe")
+async def unsubscribe(email: str = ""):
+    try:
+        em = (email or "").strip().lower()
+        if em:
+            r = pb.collection("suppressions").get_list(1, 1, {"filter": 'email="' + em + '"'})
+            if r.total_items == 0:
+                pb.collection("suppressions").create({"email": em, "reason": "unsubscribed", "added_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+        return {"ok": True, "message": "You have been unsubscribed. No further emails will be sent."}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+# ================= end v11 slice 1 =================
+
+# ================= v11 SEND ENGINE (slice 2: campaign sender) =================
+import email.message
+import ssl
+
+def _send_one_email(sender_rec, to_email, subject, body_plain, pw_dec):
+    msg = email.message.EmailMessage()
+    msg['Subject'] = subject
+    msg['From'] = f"{getattr(sender_rec, 'from_name', '')} <{getattr(sender_rec, 'from_email', '')}>"
+    msg['To'] = to_email
+    msg.set_content(body_plain)
+    host = getattr(sender_rec, 'host', '')
+    port = int(getattr(sender_rec, 'port', 587))
+    user = getattr(sender_rec, 'username', '')
+    try:
+        if port == 465:
+            context = ssl.create_default_context()
+            with smtplib.SMTP_SSL(host, port, context=context, timeout=30) as srv:
+                srv.login(user, pw_dec)
+                srv.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=30) as srv:
+                srv.ehlo()
+                try: srv.starttls(); srv.ehlo()
+                except Exception: pass
+                srv.login(user, pw_dec)
+                srv.send_message(msg)
+        return True, ""
+    except Exception as e:
+        return False, str(e)[:200]
+
+@app.post("/api/campaigns/start")
+async def start_campaign(c: dict):
+    try:
+        job_id = c.get("job_id")
+        sender_id = c.get("sender_id")
+        if not job_id or not sender_id:
+            raise HTTPException(400, "job_id and sender_id required")
+        job = pb.collection('jobs').get_one(job_id)
+        if getattr(job, 'status', '') != "complete":
+            raise HTTPException(400, "Job not complete yet")
+        res = pb.collection('results').get_list(1, 1, {"filter": f'job="{job_id}"'})
+        if res.total_items == 0:
+            raise HTTPException(404, "No results found for this job")
+        emails_to_send = res.items[0].data
+        sender_rec = pb.collection("senders").get_one(sender_id)
+        camp = pb.collection("campaigns").create({
+            "job": job_id,
+            "sender": sender_id,
+            "status": "queued",
+            "sent": 0,
+            "failed": 0,
+            "remaining": len(emails_to_send),
+            "current_step": "Queued"
+        })
+        threading.Thread(target=_run_campaign_bg, args=(camp.id, emails_to_send, sender_rec), daemon=True).start()
+        return {"ok": True, "campaign_id": camp.id, "total_emails": len(emails_to_send)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(500, "start campaign failed: " + str(e))
+
+def _run_campaign_bg(camp_id, emails_to_send, sender_rec):
+    try:
+        pw_dec = _dec(getattr(sender_rec, "password_enc", ""))
+        sent_count = 0
+        failed_count = 0
+        remaining = len(emails_to_send)
+        sups = pb.collection("suppressions").get_list(1, 2000)
+        sup_set = {getattr(s, "email", "").strip().lower() for s in sups.items}
+        pb.collection("campaigns").update(camp_id, {"status": "sending", "current_step": "Sending emails"})
+        for row in emails_to_send:
+            to_email = (row.get("email") or "").strip().lower()
+            subject = row.get("subject_a") or row.get("subject") or "Quick question"
+            body = row.get("email_body") or ""
+            seq = int(row.get("sequence_number") or 1)
+            if not to_email or not body:
+                failed_count += 1
+                remaining -= 1
+                continue
+            if to_email in sup_set:
+                pb.collection("send_log").create({
+                    "campaign": camp_id, "email": to_email, "seq": seq,
+                    "status": "skipped_suppressed", "error": "", "sent_at": time.strftime("%Y-%m-%d %H:%M:%S")
+                })
+                remaining -= 1
+                continue
+            ok, err = _send_one_email(sender_rec, to_email, subject, body, pw_dec)
+            pb.collection("send_log").create({
+                "campaign": camp_id, "email": to_email, "seq": seq,
+                "status": "sent" if ok else "failed", "error": err, "sent_at": time.strftime("%Y-%m-%d %H:%M:%S")
+            })
+            if ok:
+                sent_count += 1
+            else:
+                failed_count += 1
+            remaining -= 1
+            pb.collection("campaigns").update(camp_id, {
+                "sent": sent_count, "failed": failed_count, "remaining": remaining,
+                "current_step": f"Sent {sent_count} / Failed {failed_count}"
+            })
+            time.sleep(2)
+        pb.collection("campaigns").update(camp_id, {
+            "status": "complete", "current_step": f"Done - {sent_count} sent, {failed_count} failed"
+        })
+    except Exception as e:
+        pb.collection("campaigns").update(camp_id, {"status": "failed", "current_step": str(e)[:200]})
+
+@app.get("/api/campaigns/{cid}/status")
+async def campaign_status(cid: str):
+    try:
+        c = pb.collection("campaigns").get_one(cid)
+        return {
+            "status": getattr(c, "status", ""),
+            "sent": getattr(c, "sent", 0),
+            "failed": getattr(c, "failed", 0),
+            "remaining": getattr(c, "remaining", 0),
+            "current_step": getattr(c, "current_step", "")
+        }
+    except Exception as e:
+        raise HTTPException(404, str(e))
+# ================= end v11 slice 2 =================
+
+# ================= v11.1 SEND GUARDS (safe runner override) =================
+def _offer_url():
+    try:
+        recent = pb.collection('offers').get_list(1, 50)
+        for it in reversed(recent.items):
+            u = (getattr(it, 'url', '') or '').strip()
+            if u:
+                return u
+    except Exception:
+        pass
+    return ""
+
+def _run_campaign_bg(camp_id, emails_to_send, sender_rec, day=1, limit=None):
+    try:
+        pw_dec = _dec(getattr(sender_rec, "password_enc", ""))
+        link = _offer_url()
+        cap = int(getattr(sender_rec, "daily_cap", 50) or 50)
+        sent_count = 0
+        failed_count = 0
+        waiting = 0
+        sups = pb.collection("suppressions").get_list(1, 2000)
+        sup_set = {getattr(s, "email", "").strip().lower() for s in sups.items}
+        pb.collection("campaigns").update(camp_id, {"status": "sending", "current_step": "Sending day " + str(day)})
+        remaining = len(emails_to_send)
+        for row in emails_to_send:
+            sday = int(row.get("send_day") or 1)
+            seq = int(row.get("sequence_number") or 1)
+            if sday != day:
+                waiting += 1
+                remaining -= 1
+                continue
+            if sent_count >= cap:
+                pb.collection("campaigns").update(camp_id, {"status": "paused_cap", "sent": sent_count, "failed": failed_count, "remaining": remaining, "current_step": "Daily cap " + str(cap) + " reached - resume tomorrow"})
+                return
+            if limit is not None and sent_count >= limit:
+                break
+            to_email = (row.get("email") or "").strip().lower()
+            subject = (row.get("subject_a") or "Quick question").replace("[link]", link)
+            body = (row.get("email_body") or "").replace("[link]", link)
+            if not to_email or not body:
+                failed_count += 1
+                remaining -= 1
+                continue
+            if to_email in sup_set:
+                pb.collection("send_log").create({"campaign": camp_id, "email": to_email, "seq": seq, "status": "skipped_suppressed", "error": "", "sent_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+                waiting += 1
+                remaining -= 1
+                continue
+            ok, err = _send_one_email(sender_rec, to_email, subject, body, pw_dec)
+            pb.collection("send_log").create({"campaign": camp_id, "email": to_email, "seq": seq, "status": "sent" if ok else "failed", "error": err, "sent_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+            if ok:
+                sent_count += 1
+            else:
+                failed_count += 1
+            remaining -= 1
+            pb.collection("campaigns").update(camp_id, {"sent": sent_count, "failed": failed_count, "remaining": remaining, "current_step": "Day " + str(day) + " - sent " + str(sent_count) + " / failed " + str(failed_count)})
+            time.sleep(2)
+        pb.collection("campaigns").update(camp_id, {"status": "complete", "sent": sent_count, "failed": failed_count, "remaining": remaining, "current_step": "Day " + str(day) + " done - " + str(sent_count) + " sent, " + str(failed_count) + " failed, " + str(waiting) + " waiting for later days"})
+    except Exception as e:
+        try:
+            pb.collection("campaigns").update(camp_id, {"status": "failed", "current_step": str(e)[:200]})
+        except Exception:
+            pass
+
+@app.post("/api/campaigns/send_day")
+async def send_day(c: dict):
+    try:
+        job_id = c.get("job_id")
+        sender_id = c.get("sender_id")
+        day = int(c.get("day", 1))
+        limit = c.get("limit")
+        if limit is not None:
+            limit = int(limit)
+        if not job_id or not sender_id:
+            raise HTTPException(400, "job_id and sender_id required")
+        res = pb.collection('results').get_list(1, 1, {"filter": f'job="{job_id}"'})
+        if res.total_items == 0:
+            raise HTTPException(404, "No results for job")
+        sender_rec = pb.collection("senders").get_one(sender_id)
+        camp = pb.collection("campaigns").create({"job": job_id, "sender": sender_id, "status": "queued", "sent": 0, "failed": 0, "remaining": len(res.items[0].data), "current_step": "Queued day " + str(day)})
+        threading.Thread(target=_run_campaign_bg, args=(camp.id, res.items[0].data, sender_rec, day, limit), daemon=True).start()
+        return {"ok": True, "campaign_id": camp.id, "day": day, "limit": limit}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(500, "send_day failed: " + str(e))
+# ================= end v11.1 =================
+
+# ================= v12 slice 1: bounce auto-suppression =================
+import imaplib
+import re as _re
+
+def _bounce_emails_from_text(txt):
+    return list(set(m.group(0).lower() for m in _re.finditer(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", txt or "", _re.I)))
+
+@app.post("/api/bounces/scan")
+async def bounces_scan(b: dict):
+    sender_id = b.get("sender_id")
+    if not sender_id:
+        raise HTTPException(400, "sender_id required")
+    rec = pb.collection("senders").get_one(sender_id)
+    pw = _dec(getattr(rec, "password_enc", ""))
+    user = (getattr(rec, "username", "") or "").strip()
+    found = []
+    try:
+        M = imaplib.IMAP4_SSL("imap.gmail.com", 993)
+        M.login(user, pw)
+        M.select("INBOX")
+        typ, data = M.search(None, 'FROM', '"mailer-daemon@googlemail.com"')
+        ids = (data[0].split() if data and data[0] else [])[-50:]
+        for mid in ids:
+            typ, msgdata = M.fetch(mid, "(RFC822)")
+            raw = msgdata[0][1]
+            msg = email.message_from_bytes(raw)
+            body = ""
+            if msg.is_multipart():
+                for part in msg.walk():
+                    if part.get_content_type() == "text/plain":
+                        try:
+                            body += part.get_payload(decode=True).decode("utf-8", "replace")
+                        except Exception:
+                            pass
+            else:
+                try:
+                    body = msg.get_payload(decode=True).decode("utf-8", "replace")
+                except Exception:
+                    body = str(msg.get_payload())
+            low = body.lower()
+            if any(k in low for k in ["not found", "not delivered", "could not be delivered", "address introuvable", "invalid address", "does not exist", "blocked"]):
+                for em in _bounce_emails_from_text(body):
+                    if em != user.lower() and "mailer-daemon" not in em and "googlemail" not in em:
+                        found.append(em)
+        M.logout()
+    except Exception as e:
+        raise HTTPException(500, "imap scan failed: " + str(e)[:200])
+    added = []
+    for em in set(found):
+        r = pb.collection("suppressions").get_list(1, 1, {"filter": 'email="' + em + '"'})
+        if r.total_items == 0:
+            pb.collection("suppressions").create({"email": em, "reason": "hard-bounce-auto", "added_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+            added.append(em)
+    return {"ok": True, "bounces_found": len(set(found)), "newly_suppressed": added}
+# ================= end v12 slice 1 =================
+
+# ================= v12.2 TRACKING (open pixel + click wrap) =================
+import base64 as _b64_track
+from fastapi.responses import Response, RedirectResponse
+from fastapi import Request
+import hashlib
+
+_TRANSPARENT_PNG = _b64_track.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
+
+@app.get("/api/track/open/{campaign_id}/{email_hash}")
+async def track_open(campaign_id: str, email_hash: str, request: Request):
+    try:
+        pb.collection("tracking").create({
+            "campaign": campaign_id,
+            "email": email_hash,
+            "event_type": "open",
+            "url": "",
+            "user_agent": request.headers.get("user-agent", ""),
+            "ip": request.client.host if request.client else "",
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
+        })
+    except Exception:
+        pass
+    return Response(content=_TRANSPARENT_PNG, media_type="image/png")
+
+@app.get("/api/track/click/{campaign_id}/{email_hash}")
+async def track_click(campaign_id: str, email_hash: str, url: str, request: Request):
+    try:
+        pb.collection("tracking").create({
+            "campaign": campaign_id,
+            "email": email_hash,
+            "event_type": "click",
+            "url": url,
+            "user_agent": request.headers.get("user-agent", ""),
+            "ip": request.client.host if request.client else "",
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
+        })
+    except Exception:
+        pass
+    return RedirectResponse(url=url)
+
+def _inject_tracking(body, campaign_id, email_addr, base_url):
+    email_hash = hashlib.md5(email_addr.encode()).hexdigest()[:10]
+    pixel_url = f"{base_url}/api/track/open/{campaign_id}/{email_hash}"
+    pixel_tag = f'<img src="{pixel_url}" width="1" height="1" style="display:none" />'
+    def repl_link(m):
+        orig = m.group(0)
+        if "api/track" in orig:
+            return orig
+        return f"{base_url}/api/track/click/{campaign_id}/{email_hash}?url={orig}"
+    body_wrapped = re.sub(r'https?://[^\s<>"]+', repl_link, body)
+    return body_wrapped + "\n" + pixel_tag
+
+_orig_send_one = _send_one_email
+def _send_one_email_v12(sender_rec, to_email, subject, body, pw_dec):
+    msg = email.message.EmailMessage()
+    msg['Subject'] = subject
+    msg['From'] = f"{getattr(sender_rec, 'from_name', '')} <{getattr(sender_rec, 'from_email', '')}>"
+    msg['To'] = to_email
+    html_body = body.replace('\n', '<br>')
+    msg.set_content(body)
+    msg.add_alternative(html_body, subtype='html')
+    host = getattr(sender_rec, 'host', '')
+    port = int(getattr(sender_rec, 'port', 587))
+    user = getattr(sender_rec, 'username', '')
+    try:
+        if port == 465:
+            context = ssl.create_default_context()
+            with smtplib.SMTP_SSL(host, port, context=context, timeout=30) as srv:
+                srv.login(user, pw_dec)
+                srv.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=30) as srv:
+                srv.ehlo()
+                try: srv.starttls(); srv.ehlo()
+                except Exception: pass
+                srv.login(user, pw_dec)
+                srv.send_message(msg)
+        return True, ""
+    except Exception as e:
+        return False, str(e)[:200]
+
+_send_one_email = _send_one_email_v12
+
+_orig_run_campaign_bg = _run_campaign_bg
+def _run_campaign_bg_v12(camp_id, emails_to_send, sender_rec, day=1, limit=None):
+    try:
+        pw_dec = _dec(getattr(sender_rec, "password_enc", ""))
+        link = _offer_url()
+        cap = int(getattr(sender_rec, "daily_cap", 50) or 50)
+        sent_count = 0
+        failed_count = 0
+        waiting = 0
+        sups = pb.collection("suppressions").get_list(1, 2000)
+        sup_set = {getattr(s, "email", "").strip().lower() for s in sups.items}
+        pb.collection("campaigns").update(camp_id, {"status": "sending", "current_step": "Sending day " + str(day)})
+        remaining = len(emails_to_send)
+        base_url = "https://income-engine-backend--delcapo.replit.app"
+        for row in emails_to_send:
+            sday = int(row.get("send_day") or 1)
+            seq = int(row.get("sequence_number") or 1)
+            if sday != day:
+                waiting += 1
+                remaining -= 1
+                continue
+            if sent_count >= cap:
+                pb.collection("campaigns").update(camp_id, {"status": "paused_cap", "sent": sent_count, "failed": failed_count, "remaining": remaining, "current_step": "Daily cap " + str(cap) + " reached - resume tomorrow"})
+                return
+            if limit is not None and sent_count >= limit:
+                break
+            to_email = (row.get("email") or "").strip().lower()
+            subject = (row.get("subject_a") or "Quick question").replace("[link]", link)
+            body = (row.get("email_body") or "").replace("[link]", link)
+            body = _inject_tracking(body, camp_id, to_email, base_url)
+            if not to_email or not body:
+                failed_count += 1
+                remaining -= 1
+                continue
+            if to_email in sup_set:
+                pb.collection("send_log").create({"campaign": camp_id, "email": to_email, "seq": seq, "status": "skipped_suppressed", "error": "", "sent_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+                waiting += 1
+                remaining -= 1
+                continue
+            ok, err = _send_one_email(sender_rec, to_email, subject, body, pw_dec)
+            pb.collection("send_log").create({"campaign": camp_id, "email": to_email, "seq": seq, "status": "sent" if ok else "failed", "error": err, "sent_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+            if ok:
+                sent_count += 1
+            else:
+                failed_count += 1
+            remaining -= 1
+            pb.collection("campaigns").update(camp_id, {"sent": sent_count, "failed": failed_count, "remaining": remaining, "current_step": "Day " + str(day) + " - sent " + str(sent_count) + " / failed " + str(failed_count)})
+            time.sleep(2)
+        pb.collection("campaigns").update(camp_id, {"status": "complete", "sent": sent_count, "failed": failed_count, "remaining": remaining, "current_step": "Day " + str(day) + " done - " + str(sent_count) + " sent, " + str(failed_count) + " failed, " + str(waiting) + " waiting for later days"})
+    except Exception as e:
+        try:
+            pb.collection("campaigns").update(camp_id, {"status": "failed", "current_step": str(e)[:200]})
+        except Exception:
+            pass
+
+_run_campaign_bg = _run_campaign_bg_v12
+# ================= end v12.2 =================
+
+# ================= v12.3 WARMUP RAMP (auto-cap new senders) =================
+from datetime import datetime as _dt_warmup
+
+_orig_run_bg_v12 = _run_campaign_bg
+
+def _get_warmup_age(sender_rec):
+    created_str = getattr(sender_rec, "created", "")
+    if not created_str: return 999
+    try:
+        created_dt = _dt_warmup.strptime(created_str[:19], "%Y-%m-%d %H:%M:%S")
+        return (_dt_warmup.utcnow() - created_dt).days
+    except Exception:
+        return 999
+
+def _get_warmup_cap(age_days, max_cap):
+    if age_days < 3: return min(10, max_cap)
+    if age_days < 7: return min(20, max_cap)
+    if age_days < 14: return min(35, max_cap)
+    return max_cap
+
+def _run_campaign_bg_v12_3(camp_id, emails_to_send, sender_rec, day=1, limit=None):
+    original_cap = int(getattr(sender_rec, "daily_cap", 50) or 50)
+    age = _get_warmup_age(sender_rec)
+    effective_cap = _get_warmup_cap(age, original_cap)
+    pb.collection("campaigns").update(camp_id, {
+        "current_step": f"Warmup: Age={age}d -> Cap={effective_cap}/{original_cap}"
+    })
+    sender_rec.daily_cap = effective_cap
+    try:
+        _orig_run_bg_v12(camp_id, emails_to_send, sender_rec, day, limit)
+    finally:
+        sender_rec.daily_cap = original_cap
+
+_run_campaign_bg = _run_campaign_bg_v12_3
+
+@app.get("/api/senders/{sid}/warmup")
+async def sender_warmup(sid: str):
+    try:
+        rec = pb.collection("senders").get_one(sid)
+        original_cap = int(getattr(rec, "daily_cap", 50) or 50)
+        age = _get_warmup_age(rec)
+        cap = _get_warmup_cap(age, original_cap)
+        return {"ok": True, "age_days": age, "warmup_cap": cap, "max_cap": original_cap}
+    except Exception as e:
+        raise HTTPException(500, str(e))
+# ================= end v12.3 =================
+
+# ================= v12.4 TRACKING READ (for UI) =================
+@app.get("/api/tracking/{cid}")
+async def get_tracking(cid: str):
+    try:
+        r = pb.collection("tracking").get_list(1, 500, {"filter": f'campaign="{cid}"'})
+        return {"events": [{"type": it.event_type, "email": it.email, "time": getattr(it, "timestamp", "")} for it in r.items]}
+    except Exception as e:
+        return {"events": [], "error": str(e)}
+# ================= end v12.4 =================
+
+# ================= v13.1 REPLY SCANNER & AUTO-PAUSE =================
+import email as _email_lib
+from email.utils import parseaddr as _parseaddr
+import datetime as _dt_reply
+
+@app.post("/api/replies/scan")
+async def replies_scan(b: dict):
+    sender_id = b.get("sender_id")
+    if not sender_id:
+        raise HTTPException(400, "sender_id required")
+    rec = pb.collection("senders").get_one(sender_id)
+    pw = _dec(getattr(rec, "password_enc", ""))
+    user = (getattr(rec, "username", "") or "").strip().lower()
+    found_replies = []
+    try:
+        M = imaplib.IMAP4_SSL("imap.gmail.com", 993)
+        M.login(user, pw)
+        M.select("INBOX")
+        since_date = (_dt_reply.datetime.utcnow() - _dt_reply.timedelta(days=14)).strftime("%d-%b-%Y")
+        typ, data = M.search(None, f'(SINCE "{since_date}")')
+        ids = (data[0].split() if data and data[0] else [])[-100:]
+        all_sent = pb.collection("send_log").get_list(1, 2000)
+        sent_emails = {getattr(s, "email", "").strip().lower() for s in all_sent.items}
+        for mid in ids:
+            typ, msgdata = M.fetch(mid, "(RFC822)")
+            raw = msgdata[0][1]
+            msg = _email_lib.message_from_bytes(raw)
+            _, from_addr = _parseaddr(msg.get("From", ""))
+            from_addr = from_addr.strip().lower()
+            if not from_addr or from_addr == user or "mailer-daemon" in from_addr or "googlemail" in from_addr or "postmaster" in from_addr:
+                continue
+            if from_addr in sent_emails:
+                subject = msg.get("Subject", "(no subject)")
+                snippet = ""
+                if msg.is_multipart():
+                    for part in msg.walk():
+                        if part.get_content_type() == "text/plain":
+                            try: snippet = part.get_payload(decode=True).decode("utf-8", "replace")[:200]
+                            except: pass
+                            break
+                else:
+                    try: snippet = msg.get_payload(decode=True).decode("utf-8", "replace")[:200]
+                    except: snippet = str(msg.get_payload())[:200]
+                found_replies.append({"email": from_addr, "subject": subject, "snippet": snippet})
+        M.logout()
+    except Exception as e:
+        raise HTTPException(500, "imap reply scan failed: " + str(e)[:200])
+    newly_paused = []
+    for r in found_replies:
+        em = r["email"]
+        r_check = pb.collection("replies").get_list(1, 1, {"filter": f'email="{em}" AND subject="{r["subject"]}"'})
+        if r_check.total_items == 0:
+            pb.collection("replies").create({"email": em, "subject": r["subject"], "snippet": r["snippet"], "campaign": "auto-scan", "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")})
+        sup_check = pb.collection("suppressions").get_list(1, 1, {"filter": f'email="{em}"'})
+        if sup_check.total_items == 0:
+            pb.collection("suppressions").create({"email": em, "reason": "auto-pause-reply", "added_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+            newly_paused.append(em)
+    return {"ok": True, "replies_found": len(found_replies), "newly_paused": newly_paused}
+# ================= end v13.1 =================
+
+# ================= PHASE 4: FINAL WHOP OAUTH LOGIN =================
+import urllib.request
+import urllib.parse
+import json as _json
+import uuid as _uuid
+import time as _time
+
+WHOP_CLIENT_ID = os.environ.get("WHOP_CLIENT_ID", "")
+WHOP_CLIENT_SECRET = os.environ.get("WHOP_CLIENT_SECRET", "")
+WHOP_PRODUCT_ID = os.environ.get("WHOP_PRODUCT_ID", "")
+FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://your-lovable-app-url.com")
+
+@app.get("/api/auth/whop/callback")
+async def whop_callback(code: str = None):
+    if not code:
+        raise HTTPException(400, "No code provided by Whop")
+    try:
+        token_data = urllib.parse.urlencode({
+            "grant_type": "authorization_code",
+            "client_id": WHOP_CLIENT_ID,
+            "client_secret": WHOP_CLIENT_SECRET,
+            "code": code,
+            "redirect_uri": "https://income-engine-backend--delcapo.replit.app/api/auth/whop/callback"
+        }).encode()
+        req = urllib.request.Request("https://api.whop.com/api/v2/oauth/token", data=token_data, method="POST")
+        token_res = _json.load(urllib.request.urlopen(req))
+        access_token = token_res.get("access_token")
+        req_user = urllib.request.Request("https://api.whop.com/api/v2/users/me", headers={"Authorization": f"Bearer {access_token}"})
+        user_data = _json.load(urllib.request.urlopen(req_user))
+        user_email = user_data.get("email")
+        if not user_email:
+            return RedirectResponse(url=f"{FRONTEND_URL}/login?error=access_denied")
+        has_access = False
+        for membership in user_data.get("memberships", []):
+            if membership.get("product") == WHOP_PRODUCT_ID and membership.get("status") == "active":
+                has_access = True
+                break
+        if not has_access:
+            return RedirectResponse(url=f"{FRONTEND_URL}/login?error=access_denied")
+        try:
+            pb_user = pb.collection("users").get_list(1, 1, {"filter": f'email="{user_email}"'})
+            if pb_user.total_items > 0:
+                tenant_id = getattr(pb_user.items[0], "tenant_id", "")
+            else:
+                new_tenant_id = "tenant_" + str(_uuid.uuid4())[:8]
+                pb.collection("users").create({
+                    "email": user_email,
+                    "tenant_id": new_tenant_id,
+                    "status": "active",
+                    "name": user_data.get("username", "Whop User"),
+                    "created": _time.strftime("%Y-%m-%d %H:%M:%S")
+                })
+                tenant_id = new_tenant_id
+        except Exception as e:
+            raise HTTPException(500, "Database error: " + str(e))
+        return RedirectResponse(url=f"{FRONTEND_URL}/dashboard?tenant_id={tenant_id}&email={urllib.parse.quote(user_email)}")
+    except Exception as e:
+        raise HTTPException(500, "Auth failed: " + str(e))
+# ================= end PHASE 4 WHOP OAUTH =================
+
+# ================= AUTOPILOT SCHEDULER (Background Task) =================
+import threading
+import time as _time_sched
+from datetime import datetime as _dt_sched
+
+def _run_autopilot():
+    while True:
+        try:
+            print("[AUTOPILOT] Checking for campaigns that need to send...")
+            campaigns = pb.collection("campaigns").get_list(1, 100, {"filter": "status='active'"})
+            for campaign in campaigns.items:
+                campaign_id = getattr(campaign, "id", "")
+                current_day = getattr(campaign, "current_day", 1)
+                last_send = getattr(campaign, "last_send", "")
+                next_send_day = current_day + 1
+                if last_send:
+                    try:
+                        last_send_dt = _dt_sched.strptime(last_send, "%Y-%m-%d %H:%M:%S")
+                        hours_since = (_dt_sched.utcnow() - last_send_dt).total_seconds() / 3600
+                        if hours_since < 24:
+                            continue
+                    except:
+                        pass
+                if next_send_day > 15:
+                    pb.collection("campaigns").update(campaign_id, {"status": "completed"})
+                    print(f"[AUTOPILOT] Campaign {campaign_id} completed all touches")
+                    continue
+                try:
+                    print(f"[AUTOPILOT] Sending Day {next_send_day} for campaign {campaign_id}")
+                except Exception as e:
+                    print(f"[AUTOPILOT] Error sending for {campaign_id}: {e}")
+            print("[AUTOPILOT] Check complete. Sleeping for 1 hour...")
+            _time_sched.sleep(3600)
+        except Exception as e:
+            print(f"[AUTOPILOT] Error: {e}")
+            _time_sched.sleep(3600)
+
+@app.on_event("startup")
+async def start_autopilot():
+    autopilot_thread = threading.Thread(target=_run_autopilot, daemon=True)
+    autopilot_thread.start()
+    print("[AUTOPILOT] Background scheduler started!")
+# ================= END AUTOPILOT =================
+
+# ================= STAGE 1: ICEBREAKER ENDPOINT (PROVEN PATTERN) =================
+@app.post("/api/pipeline/stage1-icebreakers")
+async def run_stage1_icebreakers(payload: dict):
+    file_id = payload.get("file_id", "")
+    if not file_id:
+        return {"status": "error", "message": "No file_id provided"}
+    try:
+        records = pb.collection("files").get_list(1, 1, {"filter": f'id="{file_id}"'})
+        if not records.items:
+            return {"status": "error", "message": f"File {file_id} not found"}
+        record = records.items[0]
+        file_path = getattr(record, "file_path", "")
+        if not file_path:
+            return {"status": "error", "message": f"File {file_id} has no file_path"}
+        env = {**os.environ, "GROQ_API_KEY": os.environ.get("GROQ_API_KEY", "")}
+        result = subprocess.run(
+            ["python3", "./agents/icebreaker_fixed.py", file_path],
+            cwd=".", env=env, capture_output=True, text=True, timeout=300
+        )
+        if result.returncode == 0:
+            output_path = result.stdout.strip().replace("Done: ", "")
+            return {"status": "success", "message": "Icebreakers generated", "output_path": output_path}
+        else:
+            return {"status": "error", "message": result.stderr[:500]}
+    except subprocess.TimeoutExpired:
+        return {"status": "error", "message": "Icebreaker timed out after 5 minutes"}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+# ================= END STAGE 1 =================
+
+# ================= STAGE 2: SUBJECT LINES ENDPOINT (PROVEN PATTERN) =================
+@app.post("/api/pipeline/stage2-subjects")
+async def run_stage2_subjects(payload: dict):
+    file_id = payload.get("file_id", "")
+    if not file_id:
+        return {"status": "error", "message": "No file_id provided"}
+    try:
+        records = pb.collection("files").get_list(1, 1, {"filter": f'id="{file_id}"'})
+        if not records.items:
+            return {"status": "error", "message": f"File {file_id} not found"}
+        record = records.items[0]
+        file_path = getattr(record, "file_path", "")
+        if not file_path:
+            return {"status": "error", "message": f"File {file_id} has no file_path"}
+        env = {**os.environ, "GROQ_API_KEY": os.environ.get("GROQ_API_KEY", "")}
+        result = subprocess.run(
+            ["python3", "./agents/subject_lines.py", file_path],
+            cwd=".", env=env, capture_output=True, text=True, timeout=300
+        )
+        if result.returncode == 0:
+            output_path = result.stdout.strip().replace("Done: ", "")
+            return {"status": "success", "message": "Subject lines generated", "output_path": output_path}
+        else:
+            return {"status": "error", "message": result.stderr[:500]}
+    except subprocess.TimeoutExpired:
+        return {"status": "error", "message": "Subject lines timed out after 5 minutes"}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+# ================= END STAGE 2 =================
+
+# ================= STAGE 3: EMAIL BODY ENDPOINT (PROVEN PATTERN) =================
+@app.post("/api/pipeline/stage3-body")
+async def run_stage3_body(payload: dict):
+    file_id = payload.get("file_id", "")
+    if not file_id:
+        return {"status": "error", "message": "No file_id provided"}
+    try:
+        records = pb.collection("files").get_list(1, 1, {"filter": f'id="{file_id}"'})
+        if not records.items:
+            return {"status": "error", "message": f"File {file_id} not found"}
+        record = records.items[0]
+        file_path = getattr(record, "file_path", "")
+        if not file_path:
+            return {"status": "error", "message": f"File {file_id} has no file_path"}
+        env = {**os.environ, "GROQ_API_KEY": os.environ.get("GROQ_API_KEY", "")}
+        result = subprocess.run(
+            ["python3", "./agents/email_body.py", file_path],
+            cwd=".", env=env, capture_output=True, text=True, timeout=300
+        )
+        if result.returncode == 0:
+            output_path = result.stdout.strip().replace("Done: ", "")
+            return {"status": "success", "message": "Email body generated", "output_path": output_path}
+        else:
+            return {"status": "error", "message": result.stderr[:500]}
+    except subprocess.TimeoutExpired:
+        return {"status": "error", "message": "Email body timed out after 5 minutes"}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+# ================= END STAGE 3 =================
+
+# ================= STAGE 4: FINALIZE & EXPORT ENDPOINT (PROVEN PATTERN) =================
+@app.post("/api/pipeline/stage4-export")
+async def run_stage4_export(payload: dict):
+    file_id = payload.get("file_id", "")
+    if not file_id:
+        return {"status": "error", "message": "No file_id provided"}
+    try:
+        records = pb.collection("files").get_list(1, 1, {"filter": f'id="{file_id}"'})
+        if not records.items:
+            return {"status": "error", "message": f"File {file_id} not found"}
+        record = records.items[0]
+        file_path = getattr(record, "file_path", "")
+        if not file_path:
+            return {"status": "error", "message": f"File {file_id} has no file_path"}
+        result = subprocess.run(
+            ["python3", "./agents/finalize_export.py", file_path],
+            cwd=".", capture_output=True, text=True, timeout=60
+        )
+        if result.returncode == 0:
+            output_path = result.stdout.strip().replace("Done: ", "")
+            return {"status": "success", "message": "Campaign finalized", "output_path": output_path}
+        else:
+            return {"status": "error", "message": result.stderr[:500]}
+    except subprocess.TimeoutExpired:
+        return {"status": "error", "message": "Export timed out after 1 minute"}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+# ================= END STAGE 4 =================
+
+# ================= LAUNCH CAMPAIGN ENDPOINT (PROVEN PATTERN) =================
+@app.post("/api/campaigns/launch")
+async def launch_campaign(payload: dict):
+    file_id = payload.get("file_id", "")
+    sender_id = payload.get("sender_id", "")
+    if not file_id or not sender_id:
+        return {"status": "error", "message": "file_id and sender_id are required"}
+    try:
+        records = pb.collection("files").get_list(1, 1, {"filter": f'id="{file_id}"'})
+        if not records.items:
+            return {"status": "error", "message": "File not found in database"}
+        file_path = getattr(records.items[0], "file_path", "")
+        sender_rec = pb.collection("senders").get_one(sender_id)
+        with open(file_path, newline='', encoding='utf-8-sig', errors='replace') as f:
+            emails_to_send = list(csv.DictReader(f))
+        if not emails_to_send:
+            return {"status": "error", "message": "No emails found in the finalized file"}
+        camp = pb.collection("campaigns").create({
+            "job": file_id,
+            "sender": sender_id,
+            "status": "queued",
+            "sent": 0,
+            "failed": 0,
+            "remaining": len(emails_to_send),
+            "current_step": "Queued - Starting soon"
+        })
+        threading.Thread(target=_run_campaign_bg, args=(camp.id, emails_to_send, sender_rec, 1, 50), daemon=True).start()
+        return {"status": "success", "message": "Campaign launched successfully", "campaign_id": camp.id}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+# ================= END LAUNCH CAMPAIGN =================
+
+# ================= REPLY DETECTOR ENDPOINT (PROVEN PATTERN) =================
+@app.get("/api/replies/check")
+async def check_replies():
+    import imaplib
+    import email
+    import re
+
+    # SECURED: Now reads from environment variables instead of hardcoded values
+    SENDER_EMAIL = os.environ.get("SENDER_EMAIL", "")
+    SENDER_PASSWORD = os.environ.get("SENDER_PASSWORD", "")
+
+    try:
+        mail = imaplib.IMAP4_SSL('imap.gmail.com')
+        mail.login(SENDER_EMAIL, SENDER_PASSWORD)
+        mail.select('INBOX')
+        status, messages = mail.search(None, 'UNSEEN')
+        if status != 'OK':
+            return {"status": "error", "message": "IMAP search failed"}
+        email_ids = messages[0].split()
+        replied_leads = []
+        for eid in email_ids:
+            status, msg_data = mail.fetch(eid, '(RFC822)')
+            raw_email = msg_data[0][1]
+            msg = email.message_from_bytes(raw_email)
+            from_header = msg.get('From', '')
+            match = re.search(r'[\w\.\-]+@[\w\.\-]+', from_header)
+            if match:
+                lead_email = match.group(0).lower()
+                subject = msg.get('Subject', 'No Subject')
+                body = ""
+                if msg.is_multipart():
+                    for part in msg.walk():
+                        if part.get_content_type() == "text/plain":
+                            body = part.get_payload(decode=True).decode('utf-8', errors='ignore')
+                            break
+                else:
+                    body = msg.get_payload(decode=True).decode('utf-8', errors='ignore')
+                snippet = body[:200] if body else ""
+                try:
+                    pb.collection("replies").create({
+                        "email": lead_email,
+                        "subject": subject,
+                        "snippet": snippet,
+                        "status": "unread",
+                        "received_at": time.strftime("%Y-%m-%d %H:%M:%S")
+                    })
+                    replied_leads.append(lead_email)
+                except Exception as pb_err:
+                    print(f"PocketBase error for {lead_email}: {pb_err}")
+            mail.store(eid, '+FLAGS', '\\Seen')
+        mail.close()
+        mail.logout()
+        return {"status": "success", "replied_leads": replied_leads, "count": len(replied_leads)}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+# ================= END REPLY DETECTOR =================
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=8080)

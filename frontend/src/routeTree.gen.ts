@@ -10,22 +10,56 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as AgentRouteImport } from './routes/agent'
 import { Route as AnalyticsRouteImport } from './routes/analytics'
+import { Route as ExperimentsRouteImport } from './routes/experiments'
+import { Route as IntelligenceRouteImport } from './routes/intelligence'
+import { Route as LeadsRouteImport } from './routes/leads'
+import { Route as NotificationsRouteImport } from './routes/notifications'
 import { Route as OfferRouteImport } from './routes/offer'
 import { Route as PipelineRouteImport } from './routes/pipeline'
 import { Route as ResultsRouteImport } from './routes/results'
+import { Route as RotationRouteImport } from './routes/rotation'
+import { Route as SeedsRouteImport } from './routes/seeds'
+import { Route as SegmentsRouteImport } from './routes/segments'
 import { Route as SendersRouteImport } from './routes/senders'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as UploadRouteImport } from './routes/upload'
+import { Route as WarmupRouteImport } from './routes/warmup'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
+const AgentRoute = AgentRouteImport.update({
+  id: '/agent',
+  path: '/agent',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const AnalyticsRoute = AnalyticsRouteImport.update({
   id: '/analytics',
   path: '/analytics',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ExperimentsRoute = ExperimentsRouteImport.update({
+  id: '/experiments',
+  path: '/experiments',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const IntelligenceRoute = IntelligenceRouteImport.update({
+  id: '/intelligence',
+  path: '/intelligence',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const LeadsRoute = LeadsRouteImport.update({
+  id: '/leads',
+  path: '/leads',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const NotificationsRoute = NotificationsRouteImport.update({
+  id: '/notifications',
+  path: '/notifications',
   getParentRoute: () => rootRouteImport,
 } as any)
 const OfferRoute = OfferRouteImport.update({
@@ -43,6 +77,21 @@ const ResultsRoute = ResultsRouteImport.update({
   path: '/results',
   getParentRoute: () => rootRouteImport,
 } as any)
+const RotationRoute = RotationRouteImport.update({
+  id: '/rotation',
+  path: '/rotation',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SeedsRoute = SeedsRouteImport.update({
+  id: '/seeds',
+  path: '/seeds',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SegmentsRoute = SegmentsRouteImport.update({
+  id: '/segments',
+  path: '/segments',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const SendersRoute = SendersRouteImport.update({
   id: '/senders',
   path: '/senders',
@@ -58,80 +107,148 @@ const UploadRoute = UploadRouteImport.update({
   path: '/upload',
   getParentRoute: () => rootRouteImport,
 } as any)
+const WarmupRoute = WarmupRouteImport.update({
+  id: '/warmup',
+  path: '/warmup',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/agent': typeof AgentRoute
   '/analytics': typeof AnalyticsRoute
+  '/experiments': typeof ExperimentsRoute
+  '/intelligence': typeof IntelligenceRoute
+  '/leads': typeof LeadsRoute
+  '/notifications': typeof NotificationsRoute
   '/offer': typeof OfferRoute
   '/pipeline': typeof PipelineRoute
   '/results': typeof ResultsRoute
+  '/rotation': typeof RotationRoute
+  '/seeds': typeof SeedsRoute
+  '/segments': typeof SegmentsRoute
   '/senders': typeof SendersRoute
   '/settings': typeof SettingsRoute
   '/upload': typeof UploadRoute
+  '/warmup': typeof WarmupRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/agent': typeof AgentRoute
   '/analytics': typeof AnalyticsRoute
+  '/experiments': typeof ExperimentsRoute
+  '/intelligence': typeof IntelligenceRoute
+  '/leads': typeof LeadsRoute
+  '/notifications': typeof NotificationsRoute
   '/offer': typeof OfferRoute
   '/pipeline': typeof PipelineRoute
   '/results': typeof ResultsRoute
+  '/rotation': typeof RotationRoute
+  '/seeds': typeof SeedsRoute
+  '/segments': typeof SegmentsRoute
   '/senders': typeof SendersRoute
   '/settings': typeof SettingsRoute
   '/upload': typeof UploadRoute
+  '/warmup': typeof WarmupRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/agent': typeof AgentRoute
   '/analytics': typeof AnalyticsRoute
+  '/experiments': typeof ExperimentsRoute
+  '/intelligence': typeof IntelligenceRoute
+  '/leads': typeof LeadsRoute
+  '/notifications': typeof NotificationsRoute
   '/offer': typeof OfferRoute
   '/pipeline': typeof PipelineRoute
   '/results': typeof ResultsRoute
+  '/rotation': typeof RotationRoute
+  '/seeds': typeof SeedsRoute
+  '/segments': typeof SegmentsRoute
   '/senders': typeof SendersRoute
   '/settings': typeof SettingsRoute
   '/upload': typeof UploadRoute
+  '/warmup': typeof WarmupRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
+    | '/agent'
     | '/analytics'
+    | '/experiments'
+    | '/intelligence'
+    | '/leads'
+    | '/notifications'
     | '/offer'
     | '/pipeline'
     | '/results'
+    | '/rotation'
+    | '/seeds'
+    | '/segments'
     | '/senders'
     | '/settings'
     | '/upload'
+    | '/warmup'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
+    | '/agent'
     | '/analytics'
+    | '/experiments'
+    | '/intelligence'
+    | '/leads'
+    | '/notifications'
     | '/offer'
     | '/pipeline'
     | '/results'
+    | '/rotation'
+    | '/seeds'
+    | '/segments'
     | '/senders'
     | '/settings'
     | '/upload'
+    | '/warmup'
   id:
     | '__root__'
     | '/'
+    | '/agent'
     | '/analytics'
+    | '/experiments'
+    | '/intelligence'
+    | '/leads'
+    | '/notifications'
     | '/offer'
     | '/pipeline'
     | '/results'
+    | '/rotation'
+    | '/seeds'
+    | '/segments'
     | '/senders'
     | '/settings'
     | '/upload'
+    | '/warmup'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  AgentRoute: typeof AgentRoute
   AnalyticsRoute: typeof AnalyticsRoute
+  ExperimentsRoute: typeof ExperimentsRoute
+  IntelligenceRoute: typeof IntelligenceRoute
+  LeadsRoute: typeof LeadsRoute
+  NotificationsRoute: typeof NotificationsRoute
   OfferRoute: typeof OfferRoute
   PipelineRoute: typeof PipelineRoute
   ResultsRoute: typeof ResultsRoute
+  RotationRoute: typeof RotationRoute
+  SeedsRoute: typeof SeedsRoute
+  SegmentsRoute: typeof SegmentsRoute
   SendersRoute: typeof SendersRoute
   SettingsRoute: typeof SettingsRoute
   UploadRoute: typeof UploadRoute
+  WarmupRoute: typeof WarmupRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -143,11 +260,46 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/agent': {
+      id: '/agent'
+      path: '/agent'
+      fullPath: '/agent'
+      preLoaderRoute: typeof AgentRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/analytics': {
       id: '/analytics'
       path: '/analytics'
       fullPath: '/analytics'
       preLoaderRoute: typeof AnalyticsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/experiments': {
+      id: '/experiments'
+      path: '/experiments'
+      fullPath: '/experiments'
+      preLoaderRoute: typeof ExperimentsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/intelligence': {
+      id: '/intelligence'
+      path: '/intelligence'
+      fullPath: '/intelligence'
+      preLoaderRoute: typeof IntelligenceRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/leads': {
+      id: '/leads'
+      path: '/leads'
+      fullPath: '/leads'
+      preLoaderRoute: typeof LeadsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/notifications': {
+      id: '/notifications'
+      path: '/notifications'
+      fullPath: '/notifications'
+      preLoaderRoute: typeof NotificationsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/offer': {
@@ -171,6 +323,27 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ResultsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/rotation': {
+      id: '/rotation'
+      path: '/rotation'
+      fullPath: '/rotation'
+      preLoaderRoute: typeof RotationRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/seeds': {
+      id: '/seeds'
+      path: '/seeds'
+      fullPath: '/seeds'
+      preLoaderRoute: typeof SeedsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/segments': {
+      id: '/segments'
+      path: '/segments'
+      fullPath: '/segments'
+      preLoaderRoute: typeof SegmentsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/senders': {
       id: '/senders'
       path: '/senders'
@@ -192,18 +365,34 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof UploadRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/warmup': {
+      id: '/warmup'
+      path: '/warmup'
+      fullPath: '/warmup'
+      preLoaderRoute: typeof WarmupRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  AgentRoute: AgentRoute,
   AnalyticsRoute: AnalyticsRoute,
+  ExperimentsRoute: ExperimentsRoute,
+  IntelligenceRoute: IntelligenceRoute,
+  LeadsRoute: LeadsRoute,
+  NotificationsRoute: NotificationsRoute,
   OfferRoute: OfferRoute,
   PipelineRoute: PipelineRoute,
   ResultsRoute: ResultsRoute,
+  RotationRoute: RotationRoute,
+  SeedsRoute: SeedsRoute,
+  SegmentsRoute: SegmentsRoute,
   SendersRoute: SendersRoute,
   SettingsRoute: SettingsRoute,
   UploadRoute: UploadRoute,
+  WarmupRoute: WarmupRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

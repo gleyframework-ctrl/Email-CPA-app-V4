@@ -18,7 +18,7 @@ var isDecimal = /^(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?$/i;
 var ONE;
 var BASE = 1e7;
 var LOG_BASE = 7;
-var MAX_SAFE_INTEGER = 9007199254740991;
+var MAX_SAFE_INTEGER = 0x1fffffffffffff;
 var MAX_E = mathfloor(MAX_SAFE_INTEGER / LOG_BASE);
 var P = {};
 P.absoluteValue = P.abs = function() {
@@ -583,7 +583,7 @@ function ln(y, sd) {
 	c = digitsToString(xd);
 	c0 = c.charAt(0);
 	e = getBase10Exponent(x);
-	if (Math.abs(e) < 0x5543df729c000) {
+	if (Math.abs(e) < 15e14) {
 		while (c0 < 7 && c0 != 1 || c0 == 1 && c.charAt(1) > 3) {
 			x = x.times(y);
 			c = digitsToString(x.d);
