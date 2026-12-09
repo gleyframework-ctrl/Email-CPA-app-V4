@@ -1,6 +1,7 @@
 import "./lib/error-capture";
 
 import { consumeLastCapturedError } from "./lib/error-capture";
+import { handleBackendApiRequest } from "./lib/backend.server";
 import { renderErrorPage } from "./lib/error-page";
 import {
   GeminiConfigError,
@@ -97,6 +98,11 @@ export default {
       const aiResponse = await handleAiEndpoint(request, url.pathname);
       if (aiResponse) {
         return aiResponse;
+      }
+
+      const apiResponse = await handleBackendApiRequest(request, url);
+      if (apiResponse) {
+        return apiResponse;
       }
 
       const handler = await getServerEntry();

@@ -331,6 +331,7 @@ export interface SavedOptimalWindow {
   timezoneName: string;
   goal: OptimizationGoal;
   updatedAt: string;
+  hasSaved?: boolean;
 }
 
 export function saveOptimalSendWindow(rec: OptimalSendRecommendation): SavedOptimalWindow {
@@ -344,6 +345,7 @@ export function saveOptimalSendWindow(rec: OptimalSendRecommendation): SavedOpti
     timezoneName: rec.timezoneName,
     goal: rec.goal,
     updatedAt: new Date().toISOString(),
+    hasSaved: true,
   };
   if (typeof window !== "undefined") {
     try {
@@ -356,8 +358,10 @@ export function saveOptimalSendWindow(rec: OptimalSendRecommendation): SavedOpti
 }
 
 export function getSavedOptimalSendWindow(): SavedOptimalWindow {
+  let isDemoMode = false;
   if (typeof window !== "undefined") {
     try {
+      isDemoMode = window.localStorage.getItem("ie_data_mode_v1") === "demo";
       const raw = window.localStorage.getItem(OPTIMAL_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<SavedOptimalWindow>;
@@ -366,7 +370,7 @@ export function getSavedOptimalSendWindow(): SavedOptimalWindow {
             windowStartTime: parsed.windowStartTime,
             windowEndTime: parsed.windowEndTime,
             peakHourLabel: parsed.peakHourLabel ?? parsed.windowStartTime,
-            bestWeekday: parsed.bestWeekday ?? "Tuesday",
+            bestWeekday: parsed.bestWeekday ?? "—",
             liftPct: Number(parsed.liftPct ?? 0),
             timezone: parsed.timezone === "utc" ? "utc" : "local",
             timezoneName: parsed.timezoneName ?? getBrowserTimezoneName(),
@@ -375,6 +379,7 @@ export function getSavedOptimalSendWindow(): SavedOptimalWindow {
                 ? parsed.goal
                 : "balanced",
             updatedAt: parsed.updatedAt ?? new Date().toISOString(),
+            hasSaved: true,
           };
         }
       }
@@ -383,7 +388,22 @@ export function getSavedOptimalSendWindow(): SavedOptimalWindow {
     }
   }
 
-  // Compute deterministic recommendation on first access so Results/Warm-up always have a smart default
+  if (!isDemoMode) {
+    return {
+      windowStartTime: "09:00",
+      windowEndTime: "11:00",
+      peakHourLabel: "09:00",
+      bestWeekday: "—",
+      liftPct: 0,
+      timezone: "local",
+      timezoneName: getBrowserTimezoneName(),
+      goal: "balanced",
+      updatedAt: "",
+      hasSaved: false,
+    };
+  }
+
+  // Practice Mode baseline recommendation when not yet customized
   const baseline = analyzeOptimalSendTime(buildBaselineHistoricalEvents());
   return {
     windowStartTime: baseline.windowStartTime,
@@ -395,6 +415,7 @@ export function getSavedOptimalSendWindow(): SavedOptimalWindow {
     timezoneName: baseline.timezoneName,
     goal: baseline.goal,
     updatedAt: baseline.computedAt,
+    hasSaved: true,
   };
 }
 
@@ -486,12 +507,14 @@ export function analyzeRecipientOpenSchedule(
   const now = options?.now ?? new Date();
 
   const openEvents = events.filter((ev) => ev.type === "open");
-  const sourceEvents = openEvents.length > 0 ? openEvents : events;
+  const clickEvents = events.filter((ev) => ev.type === "click");
+  const sourceEvents = openEvents.length > 0 ? openEvents : clickEvents;
 
   const dayTotals = new Array<number>(7).fill(0);
   const dayLeads = Array.from({ length: 7 }, () => new Set<string>());
   const hourTotals = new Array<number>(24).fill(0);
   const slotMatrix = Array.from({ length: 7 }, () => new Array<number>(24).fill(0));
+  const slotCounts = Array.from({ length: 7 }, () => new Array<number>(24).fill(0));
   const uniqueLeads = new Set<string>();
 
   for (const ev of sourceEvents) {
@@ -507,10 +530,54 @@ export function analyzeRecipientOpenSchedule(
     dayLeads[dayIdx].add(ev.email);
     hourTotals[hour] += 1;
     slotMatrix[dayIdx][hour] += recencyWeight;
+    slotCounts[dayIdx][hour] += 1;
     uniqueLeads.add(ev.email);
   }
 
   const totalOpens = hourTotals.reduce((sum, n) => sum + n, 0);
+
+  if (totalOpens === 0) {
+    const emptyWeekdays: WeekdayOpenStat[] = WEEKDAY_DISPLAY_ORDER.map((dayIndex) => ({
+      dayIndex,
+      shortLabel: SHORT_WEEKDAYS[dayIndex],
+      label: WEEKDAYS[dayIndex],
+      opens: 0,
+      uniqueRecipients: 0,
+      sharePct: 0,
+      isBestDay: false,
+    }));
+    const emptyHourly = hourTotals.map((_, hour) => ({
+      hour,
+      label: formatHour(hour),
+      opens: 0,
+      sharePct: 0,
+      isPeakHour: false,
+      isRecommendedWindow: false,
+    }));
+    const recommendation = analyzeOptimalSendTime([], {
+      goal: "opens_clicks",
+      timezone,
+      now,
+    });
+    return {
+      recommendedDayIndex: -1,
+      recommendedDay: "—",
+      recommendedHour: -1,
+      recommendedHourLabel: "—",
+      windowEndLabel: "—",
+      nextLaunchLabel: "Waiting for opens or clicks",
+      liftPct: 0,
+      totalOpens: 0,
+      uniqueRecipients: 0,
+      confidence: "Early",
+      timezone,
+      timezoneName: timezone === "utc" ? "UTC" : getBrowserTimezoneName(),
+      weekdayStats: emptyWeekdays,
+      hourlyOpens: emptyHourly,
+      topSlots: [],
+      recommendation,
+    };
+  }
 
   // Smooth hourly open volume to locate the strongest 1-hour launch trigger
   const smoothedHour = hourTotals.map((count, idx) => {
@@ -519,7 +586,7 @@ export function analyzeRecipientOpenSchedule(
     return prev * 0.2 + count * 0.6 + next * 0.2;
   });
 
-  let recommendedHour = 9;
+  let recommendedHour = 0;
   let bestHourScore = -1;
   smoothedHour.forEach((score, h) => {
     if (score > bestHourScore) {
@@ -528,7 +595,7 @@ export function analyzeRecipientOpenSchedule(
     }
   });
 
-  let recommendedDayIndex = 2; // Tuesday default
+  let recommendedDayIndex = 0;
   let bestDayCount = -1;
   dayTotals.forEach((count, dayIdx) => {
     if (count > bestDayCount) {
@@ -537,7 +604,7 @@ export function analyzeRecipientOpenSchedule(
     }
   });
 
-  const avgHourOpens = totalOpens > 0 ? totalOpens / 24 : 0;
+  const avgHourOpens = totalOpens / 24;
   const recommendedWindowAvg =
     (hourTotals[recommendedHour] + hourTotals[(recommendedHour + 1) % 24]) / 2;
   const liftPct =
@@ -553,7 +620,7 @@ export function analyzeRecipientOpenSchedule(
       label: WEEKDAYS[dayIndex],
       opens,
       uniqueRecipients: dayLeads[dayIndex].size,
-      sharePct: totalOpens > 0 ? Math.round((opens / totalOpens) * 100) : 0,
+      sharePct: Math.round((opens / totalOpens) * 100),
       isBestDay: dayIndex === recommendedDayIndex,
     };
   });
@@ -562,19 +629,18 @@ export function analyzeRecipientOpenSchedule(
     hour,
     label: formatHour(hour),
     opens,
-    sharePct: totalOpens > 0 ? Math.round((opens / totalOpens) * 100) : 0,
+    sharePct: Math.round((opens / totalOpens) * 100),
     isPeakHour: hour === recommendedHour,
     isRecommendedWindow: hour === recommendedHour || hour === (recommendedHour + 1) % 24,
   }));
 
-  // Build top 3 non-adjacent Day + Hour launch candidates
+  // Build top 3 non-adjacent Day + Hour launch candidates exclusively from real observed events
   const allSlots: LaunchSlotCandidate[] = [];
   for (let d = 0; d < 7; d++) {
     for (let h = 0; h < 24; h++) {
-      const score = slotMatrix[d][h] + (d === recommendedDayIndex ? 0.5 : 0);
-      if (score <= 0) continue;
-      const slotOpens = Math.round(slotMatrix[d][h]);
-      const avgSlot = totalOpens > 0 ? totalOpens / 168 : 0;
+      const actualCount = slotCounts[d][h];
+      if (actualCount <= 0) continue;
+      const avgSlot = totalOpens / 168;
       const slotLift =
         avgSlot > 0
           ? Math.max(0, Math.round(((slotMatrix[d][h] - avgSlot) / avgSlot) * 100))
@@ -586,32 +652,20 @@ export function analyzeRecipientOpenSchedule(
         hour: h,
         hourLabel: formatHour(h),
         windowEndLabel: formatHour((h + 2) % 24),
-        opens: Math.max(1, slotOpens),
+        opens: actualCount,
         liftPct: Math.min(180, slotLift),
         nextOccurrenceLabel: computeNextLaunchOccurrence(d, h, timezone, now),
       });
     }
   }
 
-  allSlots.sort((a, b) => b.opens - a.opens || (a.dayIndex === recommendedDayIndex ? -1 : 1));
-  const primarySlot: LaunchSlotCandidate = {
-    id: `${recommendedDayIndex}-${recommendedHour}`,
-    dayIndex: recommendedDayIndex,
-    dayLabel: WEEKDAYS[recommendedDayIndex],
-    hour: recommendedHour,
-    hourLabel: formatHour(recommendedHour),
-    windowEndLabel: formatHour((recommendedHour + 2) % 24),
-    opens: Math.max(1, hourTotals[recommendedHour]),
-    liftPct,
-    nextOccurrenceLabel: computeNextLaunchOccurrence(
-      recommendedDayIndex,
-      recommendedHour,
-      timezone,
-      now,
-    ),
-  };
+  allSlots.sort(
+    (a, b) =>
+      b.opens - a.opens ||
+      (a.dayIndex === recommendedDayIndex ? -1 : b.dayIndex === recommendedDayIndex ? 1 : 0),
+  );
 
-  const topSlots: LaunchSlotCandidate[] = [primarySlot];
+  const topSlots: LaunchSlotCandidate[] = [];
   for (const cand of allSlots) {
     if (
       topSlots.every(
@@ -624,6 +678,11 @@ export function analyzeRecipientOpenSchedule(
     if (topSlots.length >= 3) break;
   }
 
+  if (topSlots[0]) {
+    recommendedDayIndex = topSlots[0].dayIndex;
+    recommendedHour = topSlots[0].hour;
+  }
+
   const confidence: "High" | "Moderate" | "Early" =
     totalOpens >= 100 && uniqueLeads.size >= 18 ? "High" : totalOpens >= 25 ? "Moderate" : "Early";
 
@@ -633,7 +692,6 @@ export function analyzeRecipientOpenSchedule(
     now,
   });
 
-  // Align recommendation's primary hour/day with recipient open peaks
   const alignedRecommendation: OptimalSendRecommendation = {
     ...recommendation,
     peakHour: recommendedHour,
@@ -644,7 +702,7 @@ export function analyzeRecipientOpenSchedule(
     windowEndTime: formatHour((recommendedHour + 2) % 24),
     windowLabel: `${formatHour(recommendedHour)}–${formatHour((recommendedHour + 2) % 24)}`,
     bestWeekday: WEEKDAYS[recommendedDayIndex],
-    liftPct,
+    liftPct: topSlots[0]?.liftPct ?? liftPct,
     confidence,
   };
 
@@ -660,7 +718,7 @@ export function analyzeRecipientOpenSchedule(
       timezone,
       now,
     ),
-    liftPct,
+    liftPct: topSlots[0]?.liftPct ?? liftPct,
     totalOpens,
     uniqueRecipients: uniqueLeads.size,
     confidence,

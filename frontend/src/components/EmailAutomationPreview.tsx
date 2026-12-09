@@ -1,272 +1,548 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { Link } from "@tanstack/react-router";
 import {
   ArrowRight,
   Check,
   Copy,
-  Gift,
   Layers,
+  Link2,
   Mail,
   Monitor,
-  ShoppingCart,
+  Send,
   Smartphone,
   Sparkles,
-  UserCheck,
   Users,
   Zap,
 } from "lucide-react";
 import { toast } from "sonner";
 import { HelpTip } from "@/components/HelpTip";
 import { useCampaign } from "@/context/CampaignContext";
+import { apiCall, getDataMode } from "@/lib/api";
+import type { Offer } from "@/lib/demo/agents";
+import { listSenders, type Sender } from "@/lib/senders";
 
-type TemplateId = "welcome" | "abandoned_cart" | "promotion" | "followup";
+type SequenceStepId = "day1" | "day3" | "day6";
 type DevicePreview = "desktop" | "mobile";
 
-interface LeadPersona {
+export interface PreviewEmailRow {
+  email: string;
+  first_name?: string;
+  last_name?: string;
+  company?: string;
+  city?: string;
+  state?: string;
+  niche?: string;
+  buyer_stage?: string;
+  landing_funnel_url?: string;
+  icebreaker?: string;
+  subject_a?: string;
+  subject_b?: string;
+  email_body?: string;
+  day?: number | string;
+  sequence_number?: string | number;
+}
+
+interface RealLeadPoolItem {
   id: string;
+  email: string;
   firstName: string;
   company: string;
   city: string;
-  email: string;
+  niche: string;
+  icebreaker: string;
+  trackingUrl: string;
+  subjectA: string;
+  subjectB: string;
+  emailBodyByDay: Partial<Record<SequenceStepId, string>>;
 }
 
-const PERSONAS: LeadPersona[] = [
-  {
-    id: "sarah",
-    firstName: "Sarah",
-    company: "Apex Remodeling",
-    city: "Austin",
-    email: "sarah@apexremodeling.io",
-  },
-  {
-    id: "marcus",
-    firstName: "Marcus",
-    company: "Horizon Clinic",
-    city: "Denver",
-    email: "marcus@horizonclinic.com",
-  },
-  {
-    id: "elena",
-    firstName: "Elena",
-    company: "SunGrid Home",
-    city: "Phoenix",
-    email: "elena@sungridhome.co",
-  },
-];
+interface RawLeadRecord {
+  id?: string;
+  email?: string;
+  first_name?: string;
+  company?: string;
+  city?: string;
+  niche?: string;
+  status?: string;
+  sequence_paused?: boolean;
+}
 
-interface EmailTemplateSpec {
-  id: TemplateId;
+interface AgentDecisionRecord {
+  id?: string;
+  toolName?: string;
+  category?: string;
+  campaignName?: string;
+  what?: string;
+  result?: string;
+  rawPayload?: Record<string, unknown>;
+}
+
+interface AgentStateResponse {
+  decisions?: AgentDecisionRecord[];
+  campaigns?: Array<{
+    id?: string;
+    offerId?: string;
+    offerName?: string;
+    niche?: string;
+    cpaPayoutUsd?: number;
+    senderLabel?: string;
+    senderEmail?: string;
+  }>;
+}
+
+interface SequenceSpec {
+  id: SequenceStepId;
   label: string;
+  dayNum: number;
   icon: React.ComponentType<{ className?: string }>;
   triggerBadge: string;
   delayLabel: string;
-  estOpenPct: string;
-  estCtrPct: string;
   accentColor: string;
-  subject: (ctx: TemplateContext) => string;
-  preheader: (ctx: TemplateContext) => string;
   eyebrow: string;
-  headline: (ctx: TemplateContext) => string;
-  greeting: (ctx: TemplateContext) => string;
-  paragraphs: (ctx: TemplateContext) => string[];
-  calloutTitle: (ctx: TemplateContext) => string;
-  calloutBullets: (ctx: TemplateContext) => string[];
   ctaLabel: string;
-  ctaUrl: (ctx: TemplateContext) => string;
   footerNote: string;
 }
 
-interface TemplateContext {
-  firstName: string;
-  company: string;
-  city: string;
-  offerName: string;
-  payout: number;
-}
-
-const TEMPLATES: EmailTemplateSpec[] = [
+const SEQUENCE_STEPS: SequenceSpec[] = [
   {
-    id: "welcome",
-    label: "Welcome",
-    icon: UserCheck,
-    triggerBadge: "Trigger: Verified Lead Enters Flow",
-    delayLabel: "Day 1 · Immediate",
-    estOpenPct: "54.2%",
-    estCtrPct: "14.8%",
+    id: "day1",
+    label: "Day 1 · Intro",
+    dayNum: 1,
+    icon: Send,
+    triggerBadge: "Step 1: Verified Lead + AI Icebreaker",
+    delayLabel: "Day 1 · Initial Touch",
     accentColor: "var(--color-cyan)",
-    subject: ({ firstName, city }) => `Quick intro for ${firstName} — ${city} partner availability`,
-    preheader: ({ offerName }) =>
-      `How local teams in your area are unlocking ${offerName} leads without extra ad spend.`,
-    eyebrow: "PARTNER WELCOME · DAY 1",
-    headline: ({ offerName }) => `Welcome to faster, pre-qualified ${offerName} pipeline`,
-    greeting: ({ firstName }) => `Hi ${firstName},`,
-    paragraphs: ({ company, city, offerName }) => [
-      `We noticed ${company} has strong local traction around ${city} and wanted to share how verified partners are capturing high-intent ${offerName} requests directly in their inbox.`,
-      `Instead of competing on expensive paid clicks, our automated matching routes ready-to-book inquiries straight to your team with full location and budget context.`,
-    ],
-    calloutTitle: ({ city }) => `What's included in your ${city} partner brief`,
-    calloutBullets: ({ offerName, payout }) => [
-      `Exclusive routing preview for ${offerName} ($${payout.toLocaleString()} avg deal value)`,
-      `Zero upfront retainer — pay only on qualified, verified partner actions`,
-      `2-minute calendar sync so inquiries never sit unattended`,
-    ],
-    ctaLabel: "Activate Partner Preview",
-    ctaUrl: ({ company }) =>
-      `https://income-engine.app/partner/${company.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
-    footerNote: "Sent automatically upon lead verification · Auto-pauses immediately on reply",
+    eyebrow: "SEQUENCE TOUCH 1 · DAY 1",
+    ctaLabel: "View Offer Details",
+    footerNote:
+      "Personalized opening line generated by the 3-step AI pipeline · Auto-pauses on reply",
   },
   {
-    id: "abandoned_cart",
-    label: "Abandoned Cart",
-    icon: ShoppingCart,
-    triggerBadge: "Trigger: Quote Started, Not Completed",
-    delayLabel: "4h After Drop-Off",
-    estOpenPct: "61.5%",
-    estCtrPct: "19.4%",
-    accentColor: "var(--color-gold)",
-    subject: ({ firstName, offerName }) =>
-      `${firstName}, your ${offerName} reservation is still held`,
-    preheader: () => `Pick up right where you left off — your priority slot expires in 24 hours.`,
-    eyebrow: "RECOVERY AUTOMATION · 4H TRIGGER",
-    headline: ({ company }) => `You were one step away from locking in ${company}'s slot`,
-    greeting: ({ firstName }) => `Hey ${firstName},`,
-    paragraphs: ({ company, city, offerName }) => [
-      `Looks like you started reviewing the ${offerName} program for ${company} earlier today but didn't finish confirming your ${city} territory allocation.`,
-      `We saved your configuration and pre-qualified rate so you don't have to re-enter any business details. Your saved slot remains reserved for the next 24 hours.`,
-    ],
-    calloutTitle: () => `Saved Configuration Summary`,
-    calloutBullets: ({ city, offerName, payout }) => [
-      `Territory Reservation: ${city} Metro Priority Queue`,
-      `Selected Offer Track: ${offerName} ($${payout.toLocaleString()} CPA benchmark)`,
-      `Priority Onboarding Credit: Waived setup fee if confirmed today`,
-    ],
-    ctaLabel: "Resume & Claim Territory",
-    ctaUrl: ({ company }) =>
-      `https://income-engine.app/resume/${company.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
-    footerNote: "Automated cart/quote recovery trigger · Stops automatically once confirmed",
-  },
-  {
-    id: "promotion",
-    label: "Promotion",
-    icon: Gift,
-    triggerBadge: "Trigger: High-Intent Click Segment",
-    delayLabel: "Day 6 · Offer Boost",
-    estOpenPct: "48.9%",
-    estCtrPct: "22.1%",
-    accentColor: "var(--color-success)",
-    subject: ({ city, payout }) =>
-      `[${city} Partner Bonus] Unlock $${Math.round(payout * 0.2).toLocaleString()} bonus credit this week`,
-    preheader: ({ offerName }) =>
-      `Limited Q4 partner promotion on verified ${offerName} placements.`,
-    eyebrow: "LIMITED PROMOTION · HIGH INTENT",
-    headline: ({ payout }) =>
-      `Partner Boost: +20% margin lift ($${Math.round(payout * 0.2).toLocaleString()} bonus credit)`,
-    greeting: ({ firstName }) => `Hi ${firstName},`,
-    paragraphs: ({ company, offerName, payout }) => [
-      `Because ${company} engaged with our ${offerName} breakdown, you qualify for our Q4 partner acceleration incentive through Friday.`,
-      `Every qualified conversion closed this month earns our standard $${payout.toLocaleString()} CPA benchmark plus an automatic $${Math.round(payout * 0.2).toLocaleString()} launch credit on your first batch.`,
-    ],
-    calloutTitle: () => `Promotional Window Perks`,
-    calloutBullets: ({ city, payout }) => [
-      `Bonus Credit: $${Math.round(payout * 0.2).toLocaleString()} unlocked on first 3 qualified conversions`,
-      `Dedicated A/B Subject Optimization enabled for ${city} leads`,
-      `Warm-up deliverability protection & automatic bounce scrubbing included`,
-    ],
-    ctaLabel: "Claim Partner Promotion",
-    ctaUrl: ({ company }) =>
-      `https://income-engine.app/promo/${company.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
-    footerNote: "Promotional automation wave · Includes 1-click preference opt-out",
-  },
-  {
-    id: "followup",
-    label: "Proof Follow-Up",
+    id: "day3",
+    label: "Day 3 · Follow-Up",
+    dayNum: 3,
     icon: Zap,
-    triggerBadge: "Trigger: Opened, No Reply (48h)",
-    delayLabel: "Day 3 · Proof Nudge",
-    estOpenPct: "51.0%",
-    estCtrPct: "16.3%",
+    triggerBadge: "Step 2: Opened, No Reply (48h)",
+    delayLabel: "Day 3 · Value Nudge",
     accentColor: "var(--color-purple)",
-    subject: ({ company, city }) => `Quick ${city} benchmark for ${company}`,
-    preheader: () => `38% higher reply-to-close ratio when paired with local intent signals.`,
-    eyebrow: "BEHAVIORAL FOLLOW-UP · DAY 3",
-    headline: ({ city }) => `How similar ${city} teams doubled qualified replies in 14 days`,
-    greeting: ({ firstName }) => `Hi ${firstName},`,
-    paragraphs: ({ company, city, offerName }) => [
-      `Following up quickly — teams in ${city} running ${offerName} campaigns saw a 3.4x lift in booked calls once they paired intent-matched openers with automated Day 3 proof nudges.`,
-      `Happy to send over a 60-second breakdown customized for ${company} if you're open to comparing numbers this week.`,
-    ],
-    calloutTitle: ({ city }) => `${city} 14-Day Benchmark Snapshot`,
-    calloutBullets: () => [
-      `54% average unique open rate across warmed sender rotation pools`,
-      `18.2% click-to-open intent on personalized local icebreakers`,
-      `Automatic reply detection halts follow-ups the moment a prospect responds`,
-    ],
-    ctaLabel: "View 60-Second Case Study",
-    ctaUrl: ({ company }) =>
-      `https://income-engine.app/case/${company.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
-    footerNote: "Behavioral open-no-reply branch · Auto-suppressed on conversion or reply",
+    eyebrow: "SEQUENCE TOUCH 2 · DAY 3",
+    ctaLabel: "Check Eligibility & Details",
+    footerNote:
+      "Sent only if lead has not replied or unsubscribed · Auto-pauses immediately on reply",
+  },
+  {
+    id: "day6",
+    label: "Day 6 · Direct Offer",
+    dayNum: 6,
+    icon: Sparkles,
+    triggerBadge: "Step 3: Final Sequence Check-In",
+    delayLabel: "Day 6 · Direct Tracking Link",
+    accentColor: "var(--color-gold)",
+    eyebrow: "SEQUENCE TOUCH 3 · DAY 6",
+    ctaLabel: "Open Offer Link",
+    footerNote: "Final sequence touch · Includes 1-click unsubscribe compliance footer",
   },
 ];
 
-export function EmailAutomationPreview() {
+function inferNameFromEmail(email: string): string {
+  const local = email.split("@")[0] ?? "";
+  const clean =
+    local
+      .replace(/[._-]+/g, " ")
+      .trim()
+      .split(/\s+/)[0] ?? "";
+  if (!clean) return "there";
+  return clean.charAt(0).toUpperCase() + clean.slice(1);
+}
+
+function inferCompanyFromEmail(email: string): string {
+  const domain = email.split("@")[1] ?? "";
+  const host = domain.split(".")[0] ?? "";
+  if (!host) return "your team";
+  return host.charAt(0).toUpperCase() + host.slice(1);
+}
+
+function extractIcebreakerFromDecisions(
+  decisions: AgentDecisionRecord[],
+  leadEmail?: string,
+  company?: string,
+): string {
+  const emailLow = (leadEmail || "").trim().toLowerCase();
+  const compLow = (company || "").trim().toLowerCase();
+
+  const iceDecisions = decisions.filter(
+    (d) =>
+      d.toolName === "write_icebreaker" ||
+      d.toolName === "leads_batch_classify" ||
+      d.category === "personalization",
+  );
+
+  // First try exact match for lead email or company in rawPayload/what
+  for (const d of iceDecisions) {
+    const raw = d.rawPayload ?? {};
+    const payloadIce = typeof raw.icebreaker === "string" ? raw.icebreaker.trim() : "";
+    const rawEmail = typeof raw.lead_email === "string" ? raw.lead_email.toLowerCase() : "";
+    const rawComp = typeof raw.company_name === "string" ? raw.company_name.toLowerCase() : "";
+    const whatLow = (d.what ?? "").toLowerCase();
+
+    if (
+      payloadIce &&
+      ((emailLow && (rawEmail === emailLow || whatLow.includes(emailLow))) ||
+        (compLow && (rawComp === compLow || whatLow.includes(compLow))))
+    ) {
+      return payloadIce;
+    }
+  }
+
+  // Fallback to most recent write_icebreaker run output
+  for (const d of iceDecisions) {
+    const raw = d.rawPayload ?? {};
+    const payloadIce = typeof raw.icebreaker === "string" ? raw.icebreaker.trim() : "";
+    if (payloadIce) return payloadIce;
+    if (d.toolName === "write_icebreaker" && d.result && d.result.trim()) {
+      return d.result.trim();
+    }
+  }
+
+  return "";
+}
+
+export function EmailAutomationPreview({
+  emails: emailsProp,
+  selectedSender,
+}: {
+  emails?: PreviewEmailRow[];
+  selectedSender?: Sender | null;
+}) {
   const { state } = useCampaign();
-  const [selectedId, setSelectedId] = useState<TemplateId>("welcome");
-  const [personaId, setPersonaId] = useState<string>(PERSONAS[0].id);
+  const [selectedId, setSelectedId] = useState<SequenceStepId>("day1");
+  const [selectedLeadKey, setSelectedLeadKey] = useState<string>("");
   const [device, setDevice] = useState<DevicePreview>("desktop");
   const [abVariant, setAbVariant] = useState<"A" | "B">("A");
   const [copied, setCopied] = useState(false);
 
+  const [fetchedOffers, setFetchedOffers] = useState<Offer[]>([]);
+  const [fetchedLeads, setFetchedLeads] = useState<RawLeadRecord[]>([]);
+  const [fetchedDecisions, setFetchedDecisions] = useState<AgentDecisionRecord[]>([]);
+  const [fetchedSenders, setFetchedSenders] = useState<Sender[]>([]);
+  const [agentCampaigns, setAgentCampaigns] = useState<
+    NonNullable<AgentStateResponse["campaigns"]>
+  >([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadRealContext = async () => {
+      const [offersRes, leadsRes, agentRes, sendersRes] = await Promise.allSettled([
+        apiCall<Offer[] | { offers?: Offer[] }>("GET", "/api/offers"),
+        apiCall<RawLeadRecord[]>("GET", "/api/leads"),
+        apiCall<AgentStateResponse>("GET", "/api/agent/state"),
+        listSenders(),
+      ]);
+      if (cancelled) return;
+
+      if (offersRes.status === "fulfilled") {
+        const raw = offersRes.value;
+        const list = Array.isArray(raw)
+          ? raw
+          : raw && typeof raw === "object" && Array.isArray(raw.offers)
+            ? raw.offers
+            : [];
+        setFetchedOffers(list);
+      }
+      if (leadsRes.status === "fulfilled" && Array.isArray(leadsRes.value)) {
+        setFetchedLeads(leadsRes.value);
+      }
+      if (agentRes.status === "fulfilled" && agentRes.value) {
+        setFetchedDecisions(
+          Array.isArray(agentRes.value.decisions) ? agentRes.value.decisions : [],
+        );
+        setAgentCampaigns(Array.isArray(agentRes.value.campaigns) ? agentRes.value.campaigns : []);
+      }
+      if (sendersRes.status === "fulfilled" && Array.isArray(sendersRes.value)) {
+        setFetchedSenders(sendersRes.value);
+      }
+    };
+
+    void loadRealContext();
+    const onModeChange = () => void loadRealContext();
+    window.addEventListener("ie-data-mode-change", onModeChange);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("ie-data-mode-change", onModeChange);
+    };
+  }, [state.offerId, state.jobId, state.emails]);
+
+  const contextEmails = useMemo(
+    () => emailsProp ?? (state.emails as PreviewEmailRow[] | null) ?? [],
+    [emailsProp, state.emails],
+  );
+
+  // Match real offer from CampaignContext or backend /api/offers
+  const matchedOffer = useMemo(() => {
+    if (state.offerId) {
+      const byId = fetchedOffers.find((o) => o.id === state.offerId);
+      if (byId) return byId;
+    }
+    const activeCampOfferId = agentCampaigns[0]?.offerId;
+    if (activeCampOfferId) {
+      const byCamp = fetchedOffers.find((o) => o.id === activeCampOfferId);
+      if (byCamp) return byCamp;
+    }
+    return null;
+  }, [fetchedOffers, state.offerId, agentCampaigns]);
+
+  const realOfferName = useMemo(
+    () =>
+      state.offerName?.trim() ||
+      matchedOffer?.name?.trim() ||
+      agentCampaigns[0]?.offerName?.trim() ||
+      "",
+    [state.offerName, matchedOffer?.name, agentCampaigns],
+  );
+
+  const realOfferPayout = useMemo(() => {
+    const ctxPay = Number(state.offerPayout ?? 0);
+    if (ctxPay > 0) return ctxPay;
+    const offerPay = Number(matchedOffer?.cpa_payout_usd ?? matchedOffer?.payout ?? 0);
+    if (offerPay > 0) return offerPay;
+    return Number(agentCampaigns[0]?.cpaPayoutUsd ?? 0) || 0;
+  }, [state.offerPayout, matchedOffer, agentCampaigns]);
+
+  const realOfferType = useMemo(
+    () => (state.offerType || matchedOffer?.offer_type || "CPA").trim().toUpperCase(),
+    [state.offerType, matchedOffer?.offer_type],
+  );
+
+  const realTrackingUrl = useMemo(() => {
+    const firstRowUrl = contextEmails.find((r) => r.landing_funnel_url)?.landing_funnel_url?.trim();
+    return (
+      firstRowUrl ||
+      state.trackingUrl?.trim() ||
+      state.landingFunnelUrl?.trim() ||
+      String(matchedOffer?.tracking_url ?? matchedOffer?.url ?? "").trim()
+    );
+  }, [contextEmails, state.trackingUrl, state.landingFunnelUrl, matchedOffer]);
+
+  // Build deduplicated real lead pool from Step 3 generated rows + PocketBase /api/leads
+  const leadPool: RealLeadPoolItem[] = useMemo(() => {
+    const map = new Map<string, RealLeadPoolItem>();
+
+    for (const row of contextEmails) {
+      const email = String(row.email ?? "").trim();
+      if (!email) continue;
+      const key = email.toLowerCase();
+      const existing = map.get(key) ?? {
+        id: key,
+        email,
+        firstName: String(row.first_name ?? "").trim() || inferNameFromEmail(email),
+        company: String(row.company ?? "").trim() || inferCompanyFromEmail(email),
+        city: String(row.city ?? row.state ?? "").trim(),
+        niche: String(row.niche ?? "").trim(),
+        icebreaker: String(row.icebreaker ?? "").trim(),
+        trackingUrl: String(row.landing_funnel_url ?? "").trim(),
+        subjectA: String(row.subject_a ?? "").trim(),
+        subjectB: String(row.subject_b ?? "").trim(),
+        emailBodyByDay: {},
+      };
+
+      const dayVal = Number(row.day ?? row.sequence_number ?? 1);
+      const stepKey: SequenceStepId = dayVal >= 6 ? "day6" : dayVal >= 3 ? "day3" : "day1";
+      if (row.email_body && String(row.email_body).trim()) {
+        existing.emailBodyByDay[stepKey] = String(row.email_body).trim();
+      }
+      if (!existing.icebreaker && row.icebreaker) {
+        existing.icebreaker = String(row.icebreaker).trim();
+      }
+      if (!existing.trackingUrl && row.landing_funnel_url) {
+        existing.trackingUrl = String(row.landing_funnel_url).trim();
+      }
+      if (!existing.subjectA && row.subject_a) {
+        existing.subjectA = String(row.subject_a).trim();
+      }
+      if (!existing.subjectB && row.subject_b) {
+        existing.subjectB = String(row.subject_b).trim();
+      }
+      map.set(key, existing);
+    }
+
+    const activePbLeads = fetchedLeads.filter(
+      (l) => l.status !== "skipped" && !l.sequence_paused && Boolean(l.email),
+    );
+    const pbPool = activePbLeads.length > 0 ? activePbLeads : fetchedLeads.filter((l) => l.email);
+
+    for (const l of pbPool.slice(0, 25)) {
+      const email = String(l.email ?? "").trim();
+      if (!email) continue;
+      const key = email.toLowerCase();
+      const company = String(l.company ?? "").trim() || inferCompanyFromEmail(email);
+      const existing = map.get(key);
+      if (existing) {
+        if (!existing.icebreaker) {
+          existing.icebreaker = extractIcebreakerFromDecisions(fetchedDecisions, email, company);
+        }
+        continue;
+      }
+      map.set(key, {
+        id: String(l.id ?? key),
+        email,
+        firstName: String(l.first_name ?? "").trim() || inferNameFromEmail(email),
+        company,
+        city: String(l.city ?? "").trim(),
+        niche: String(l.niche ?? "").trim(),
+        icebreaker: extractIcebreakerFromDecisions(fetchedDecisions, email, company),
+        trackingUrl: "",
+        subjectA: "",
+        subjectB: "",
+        emailBodyByDay: {},
+      });
+    }
+
+    return [...map.values()];
+  }, [contextEmails, fetchedLeads, fetchedDecisions]);
+
+  const latestAiIcebreaker = useMemo(
+    () => extractIcebreakerFromDecisions(fetchedDecisions),
+    [fetchedDecisions],
+  );
+
+  // Active campaign exists when Steps 1-3 produced generated emails/job OR an active offer + lead pool + AI run exists
+  const hasActiveCampaign = useMemo(() => {
+    const hasCompletedPipeline = Boolean(state.jobId) || contextEmails.length > 0;
+    const hasOfferAndRun =
+      Boolean(realOfferName) &&
+      leadPool.length > 0 &&
+      (Boolean(latestAiIcebreaker) || getDataMode() === "demo");
+    return hasCompletedPipeline || hasOfferAndRun;
+  }, [state.jobId, contextEmails.length, realOfferName, leadPool.length, latestAiIcebreaker]);
+
+  const activeLead = useMemo(() => {
+    if (leadPool.length === 0) return null;
+    if (selectedLeadKey) {
+      const match = leadPool.find((l) => l.id === selectedLeadKey || l.email === selectedLeadKey);
+      if (match) return match;
+    }
+    return leadPool[0];
+  }, [leadPool, selectedLeadKey]);
+
+  const activeSenderDisplay = useMemo(() => {
+    const s = selectedSender ?? fetchedSenders[0];
+    if (s) {
+      const name = (s.from_name || s.label || "").trim();
+      const addr = (s.from_email || s.username || "").trim();
+      if (name && addr) return `${name} <${addr}>`;
+      if (addr) return addr;
+      if (name) return name;
+    }
+    const campSender = agentCampaigns.find((c) => c.senderEmail);
+    if (campSender?.senderEmail) {
+      return campSender.senderLabel
+        ? `${campSender.senderLabel} <${campSender.senderEmail}>`
+        : campSender.senderEmail;
+    }
+    return "Configured SMTP Sender (select in Step 4)";
+  }, [selectedSender, fetchedSenders, agentCampaigns]);
+
   const template = useMemo(
-    () => TEMPLATES.find((t) => t.id === selectedId) ?? TEMPLATES[0],
+    () => SEQUENCE_STEPS.find((t) => t.id === selectedId) ?? SEQUENCE_STEPS[0],
     [selectedId],
   );
-  const persona = useMemo(
-    () => PERSONAS.find((p) => p.id === personaId) ?? PERSONAS[0],
-    [personaId],
-  );
 
-  const ctx: TemplateContext = useMemo(
-    () => ({
-      firstName: persona.firstName,
-      company: persona.company,
-      city: persona.city,
-      offerName: state.offerName?.trim() || "Premium Bathroom Refresh",
-      payout: state.offerPayout || 1250,
-    }),
-    [persona, state.offerName, state.offerPayout],
-  );
+  const resolvedTrackingUrl = activeLead?.trackingUrl || realTrackingUrl;
+  const resolvedIcebreaker = activeLead?.icebreaker || latestAiIcebreaker;
 
   const renderedSubject = useMemo(() => {
-    const base = template.subject(ctx);
-    if (abVariant === "A") return base;
-    return `${ctx.company} × ${ctx.offerName} — ${base}`;
-  }, [template, ctx, abVariant]);
+    if (!activeLead) return "";
+    const subjectA =
+      activeLead.subjectA ||
+      state.subjectA?.trim() ||
+      `Quick question about ${activeLead.company}${realOfferName ? ` — ${realOfferName}` : ""}`;
+    const subjectB =
+      activeLead.subjectB ||
+      state.subjectB?.trim() ||
+      `${activeLead.firstName}, quick ${realOfferName || "campaign"} note for ${activeLead.company}`;
 
-  const renderedPreheader = template.preheader(ctx);
-  const renderedHeadline = template.headline(ctx);
-  const renderedGreeting = template.greeting(ctx);
-  const renderedParagraphs = template.paragraphs(ctx);
-  const renderedCalloutTitle = template.calloutTitle(ctx);
-  const renderedCalloutBullets = template.calloutBullets(ctx);
-  const renderedUrl = template.ctaUrl(ctx);
+    const rawSubj = abVariant === "A" ? subjectA : subjectB;
+    return rawSubj
+      .replace(/\{\{first_name\}\}/gi, activeLead.firstName)
+      .replace(/\{\{company\}\}/gi, activeLead.company)
+      .replace(/\{\{city\}\}/gi, activeLead.city || "your area");
+  }, [activeLead, abVariant, state.subjectA, state.subjectB, realOfferName]);
+
+  const renderedPreheader = useMemo(() => {
+    if (resolvedIcebreaker) return resolvedIcebreaker;
+    if (realOfferName) return `Personalized ${realOfferName} sequence preview`;
+    return "Personalized campaign sequence preview";
+  }, [resolvedIcebreaker, realOfferName]);
+
+  const renderedParagraphs = useMemo(() => {
+    if (!activeLead) return [];
+    const customBody = activeLead.emailBodyByDay[selectedId];
+    if (customBody) {
+      return customBody
+        .split(/\n{2,}/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+    }
+
+    const offerTitle = realOfferName || "selected offer";
+    const locPhrase = activeLead.city ? ` in ${activeLead.city}` : "";
+    const hookText = state.leadMagnet?.trim();
+
+    if (selectedId === "day1") {
+      return [
+        resolvedIcebreaker ||
+          `I noticed ${activeLead.company}${locPhrase} and wanted to share a relevant ${offerTitle} opportunity.`,
+        hookText
+          ? `We put together a direct resource for ${activeLead.company}: ${hookText}.`
+          : `If ${activeLead.company} is reviewing new ${state.offerNiche || matchedOffer?.niche || "service"} options right now, you can inspect the live ${offerTitle} details below.`,
+      ];
+    }
+
+    if (selectedId === "day3") {
+      return [
+        `Following up briefly on my note for ${activeLead.company}${locPhrase} regarding ${offerTitle}.`,
+        resolvedIcebreaker
+          ? `Context from our AI research: ${resolvedIcebreaker}`
+          : `Let me know if you'd like me to keep ${offerTitle} open for your team or point you straight to the details.`,
+      ];
+    }
+
+    return [
+      `Final quick check-in for ${activeLead.firstName} at ${activeLead.company} on ${offerTitle}.`,
+      resolvedTrackingUrl
+        ? `You can review the offer directly via the tracked link below — or simply reply if this isn't a fit and we won't follow up again.`
+        : `Reply if you'd like us to send the details over, or opt out below with 1 click.`,
+    ];
+  }, [
+    activeLead,
+    selectedId,
+    resolvedIcebreaker,
+    realOfferName,
+    state.leadMagnet,
+    state.offerNiche,
+    matchedOffer?.niche,
+    resolvedTrackingUrl,
+  ]);
 
   const handleCopy = async () => {
+    if (!activeLead) return;
     const text = [
+      `From: ${activeSenderDisplay}`,
+      `To: ${activeLead.firstName} <${activeLead.email}>`,
       `Subject: ${renderedSubject}`,
-      `Preheader: ${renderedPreheader}`,
       "",
-      renderedGreeting,
+      `Hi ${activeLead.firstName},`,
       "",
       ...renderedParagraphs,
       "",
-      `${renderedCalloutTitle}:`,
-      ...renderedCalloutBullets.map((b) => `• ${b}`),
-      "",
-      `[${template.ctaLabel}] -> ${renderedUrl}`,
-    ].join("\n");
+      resolvedTrackingUrl ? `[${template.ctaLabel}] -> ${resolvedTrackingUrl}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
-      toast.success(`Copied "${template.label}" template to clipboard.`);
+      toast.success(`Copied "${template.label}" preview to clipboard.`);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
       toast.error("Unable to copy to clipboard.");
@@ -288,284 +564,317 @@ export function EmailAutomationPreview() {
             Live-Rendered Sequence Templates
           </h2>
           <p className="mt-0.5 text-xs text-[var(--color-text-secondary)]">
-            Toggle automation triggers and lead personas to inspect the exact HTML email experience
-            before dispatching.
+            {hasActiveCampaign
+              ? "Inspect how your real offer, AI icebreaker, lead fields, and tracking link render across the 3-day sequence."
+              : "Preview renders your live offer, lead pool, AI icebreaker, and tracking link once a campaign is active."}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Persona Switcher */}
-          <div className="inline-flex items-center gap-1.5">
-            <div className="relative">
-              <Users
-                className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--color-text-secondary)]"
-                aria-hidden="true"
-              />
-              <select
-                aria-label="Preview lead persona"
-                value={personaId}
-                onChange={(e) => setPersonaId(e.target.value)}
-                className="h-8 rounded border border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] pl-8 pr-2.5 font-mono text-xs text-[var(--color-text-primary)]"
-              >
-                {PERSONAS.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.firstName} · {p.company} ({p.city})
-                  </option>
-                ))}
-              </select>
-            </div>
-            <HelpTip
-              label="Preview person"
-              text="Pick a sample person to see how their real name and business fill into the email."
-            />
-          </div>
-
-          {/* A/B Subject Toggle */}
-          <div className="inline-flex rounded border border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] p-0.5 font-mono text-xs">
-            {(["A", "B"] as const).map((v) => (
-              <button
-                key={v}
-                type="button"
-                onClick={() => setAbVariant(v)}
-                className={`inline-flex items-center gap-1 rounded px-2 py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  abVariant === v
-                    ? "bg-[var(--color-gold)]/15 text-[var(--color-gold)]"
-                    : "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
-                }`}
-              >
-                <Layers className="h-3 w-3" aria-hidden="true" />
-                <span>Split {v}</span>
-              </button>
-            ))}
-          </div>
-
-          {/* Device Toggle */}
-          <div className="inline-flex rounded border border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] p-0.5 font-mono text-xs">
-            <button
-              type="button"
-              onClick={() => setDevice("desktop")}
-              aria-label="Desktop email preview"
-              className={`inline-flex items-center gap-1 rounded px-2 py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                device === "desktop"
-                  ? "bg-[var(--color-bg-surface)] text-[var(--color-text-primary)]"
-                  : "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
-              }`}
-            >
-              <Monitor className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Desktop</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setDevice("mobile")}
-              aria-label="Mobile email preview"
-              className={`inline-flex items-center gap-1 rounded px-2 py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                device === "mobile"
-                  ? "bg-[var(--color-bg-surface)] text-[var(--color-text-primary)]"
-                  : "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
-              }`}
-            >
-              <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Mobile</span>
-            </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={handleCopy}
-            className="inline-flex h-8 items-center gap-1.5 rounded border border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] px-2.5 font-mono text-xs text-[var(--color-text-primary)] hover:border-[var(--color-cyan)]/50 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            {copied ? (
-              <Check className="h-3.5 w-3.5 text-[var(--color-success)]" aria-hidden="true" />
-            ) : (
-              <Copy className="h-3.5 w-3.5 text-[var(--color-cyan)]" aria-hidden="true" />
-            )}
-            {copied ? "Copied" : "Copy Email"}
-          </button>
-        </div>
-      </div>
-
-      {/* Template Selector Tabs */}
-      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-        {TEMPLATES.map((item) => {
-          const Icon = item.icon;
-          const active = item.id === selectedId;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setSelectedId(item.id)}
-              className={`flex flex-col items-start rounded-md border p-3 text-left transition-all cursor-pointer ${
-                active
-                  ? "border-[var(--color-cyan)]/60 bg-[var(--color-cyan)]/10 shadow-sm"
-                  : "border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)]/50 hover:border-[var(--color-border-subtle)] hover:bg-[var(--color-bg-elevated)]"
-              }`}
-            >
-              <div className="flex w-full items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 font-display text-sm font-semibold text-[var(--color-text-primary)]">
-                  <Icon
-                    className={`h-4 w-4 ${active ? "text-[var(--color-cyan)]" : "text-[var(--color-text-secondary)]"}`}
+        {hasActiveCampaign && (
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Real Lead Selector */}
+            {leadPool.length > 0 && activeLead && (
+              <div className="inline-flex items-center gap-1.5">
+                <div className="relative">
+                  <Users
+                    className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--color-text-secondary)]"
+                    aria-hidden="true"
                   />
-                  {item.label}
-                </span>
-                <span className="font-mono text-[10px] text-[var(--color-text-secondary)]">
-                  {item.estCtrPct} CTR
-                </span>
-              </div>
-              <span className="mt-1 font-mono text-[10px] text-[var(--color-text-secondary)] truncate w-full">
-                {item.delayLabel}
-              </span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Live Email Canvas */}
-      <div className="rounded-lg border border-[var(--color-border-subtle)] bg-[var(--color-bg-primary)]/80 p-4 sm:p-6">
-        <div
-          className={`mx-auto transition-all duration-300 ${
-            device === "mobile" ? "max-w-[380px]" : "max-w-3xl"
-          }`}
-        >
-          {/* Inbox Metadata Header */}
-          <div className="rounded-t-lg border border-b-0 border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] px-4 py-3 space-y-1.5 font-mono text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-border-subtle)] pb-2">
-              <div className="flex items-center gap-1.5">
-                <span className="h-2.5 w-2.5 rounded-full bg-red-500/70" />
-                <span className="h-2.5 w-2.5 rounded-full bg-amber-400/70" />
-                <span className="h-2.5 w-2.5 rounded-full bg-emerald-400/70" />
-                <span className="ml-2 text-[10px] uppercase tracking-wider text-[var(--color-text-secondary)]">
-                  {template.triggerBadge}
-                </span>
-              </div>
-              <div className="flex items-center gap-3 text-[10px] tabular-nums">
-                <span className="text-[var(--color-success)]">Open {template.estOpenPct}</span>
-                <span className="text-[var(--color-cyan)]">CTR {template.estCtrPct}</span>
-              </div>
-            </div>
-
-            <div className="grid gap-1 text-[11px]">
-              <div className="flex items-baseline gap-2">
-                <span className="w-16 shrink-0 text-[var(--color-text-secondary)]">From:</span>
-                <span className="text-[var(--color-text-primary)] truncate">
-                  Alex Rivera · Partner Growth &lt;alex@growth-relay.io&gt;
-                </span>
-              </div>
-              <div className="flex items-baseline gap-2">
-                <span className="w-16 shrink-0 text-[var(--color-text-secondary)]">To:</span>
-                <span className="text-[var(--color-cyan)] truncate">
-                  {persona.firstName} ({persona.email})
-                </span>
-              </div>
-              <div className="flex items-baseline gap-2">
-                <span className="w-16 shrink-0 text-[var(--color-text-secondary)]">Subject:</span>
-                <span className="font-semibold text-[var(--color-text-primary)]">
-                  <span className="mr-1.5 text-[var(--color-gold)]">[{abVariant}]</span>
-                  {renderedSubject}
-                </span>
-              </div>
-              <div className="flex items-baseline gap-2">
-                <span className="w-16 shrink-0 text-[var(--color-text-secondary)]">Preview:</span>
-                <span className="text-[var(--color-text-secondary)] truncate">
-                  {renderedPreheader}
-                </span>
-              </div>
-            </div>
-          </div>
-
-          {/* Rendered Email Card Body */}
-          <div className="rounded-b-lg border border-[var(--color-border-subtle)] bg-[#0f131b] p-5 sm:p-7 space-y-5 text-[var(--color-text-primary)] shadow-inner">
-            {/* Brand Banner */}
-            <div className="flex items-center justify-between border-b border-white/10 pb-4">
-              <div className="flex items-center gap-2">
-                <span
-                  className="flex h-7 w-7 items-center justify-center rounded-md border border-white/15 bg-white/5"
-                  style={{ color: template.accentColor }}
-                >
-                  <Sparkles className="h-4 w-4" />
-                </span>
-                <div>
-                  <div className="font-display text-xs font-semibold tracking-wide text-white">
-                    {ctx.offerName}
-                  </div>
-                  <div className="font-mono text-[9px] uppercase tracking-widest text-slate-400">
-                    {template.eyebrow}
-                  </div>
+                  <select
+                    aria-label="Preview real campaign lead"
+                    value={activeLead.id}
+                    onChange={(e) => setSelectedLeadKey(e.target.value)}
+                    className="h-8 max-w-64 rounded border border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] pl-8 pr-2.5 font-mono text-xs text-[var(--color-text-primary)]"
+                  >
+                    {leadPool.map((lead) => (
+                      <option key={lead.id} value={lead.id}>
+                        {lead.firstName} · {lead.company}
+                        {lead.city ? ` (${lead.city})` : ""}
+                      </option>
+                    ))}
+                  </select>
                 </div>
+                <HelpTip
+                  label="Preview campaign lead"
+                  text="Switch between real leads in your campaign pool to inspect their personalized icebreaker and merged tracking link."
+                />
               </div>
-              <span className="rounded border border-white/10 bg-white/5 px-2 py-0.5 font-mono text-[10px] text-[var(--color-gold)]">
-                ${ctx.payout.toLocaleString()} CPA
-              </span>
-            </div>
+            )}
 
-            {/* Email Hero Headline & Copy */}
-            <div className="space-y-3">
-              <h3
-                className={`font-display font-semibold leading-snug text-white ${
-                  device === "mobile" ? "text-lg" : "text-xl"
-                }`}
-              >
-                {renderedHeadline}
-              </h3>
-              <p className="text-sm text-slate-200">{renderedGreeting}</p>
-              {renderedParagraphs.map((para, idx) => (
-                <p key={idx} className="text-sm leading-relaxed text-slate-300">
-                  {para}
-                </p>
+            {/* A/B Subject Toggle */}
+            <div className="inline-flex rounded border border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] p-0.5 font-mono text-xs">
+              {(["A", "B"] as const).map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => setAbVariant(v)}
+                  className={`inline-flex items-center gap-1 rounded px-2 py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    abVariant === v
+                      ? "bg-[var(--color-gold)]/15 text-[var(--color-gold)]"
+                      : "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
+                  }`}
+                >
+                  <Layers className="h-3 w-3" aria-hidden="true" />
+                  <span>Split {v}</span>
+                </button>
               ))}
             </div>
 
-            {/* Embedded Value Callout Card */}
-            <div
-              className="rounded-md border bg-white/[0.03] p-4 space-y-2.5"
-              style={{ borderColor: "rgba(255,255,255,0.12)" }}
-            >
-              <div
-                className="font-mono text-[11px] font-semibold uppercase tracking-wider"
-                style={{ color: template.accentColor }}
-              >
-                {renderedCalloutTitle}
-              </div>
-              <ul className="space-y-1.5 text-xs text-slate-200">
-                {renderedCalloutBullets.map((bullet, idx) => (
-                  <li key={idx} className="flex items-start gap-2">
-                    <span style={{ color: template.accentColor }} className="mt-0.5 shrink-0">
-                      <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                    </span>
-                    <span>{bullet}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-
-            {/* Interactive CTA Button Preview */}
-            <div className="pt-1 space-y-2">
+            {/* Device Toggle */}
+            <div className="inline-flex rounded border border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] p-0.5 font-mono text-xs">
               <button
                 type="button"
-                onClick={() =>
-                  toast.info(`Tracked CTA URL (${renderedUrl}) is ready for live dispatch.`)
-                }
-                className="inline-flex w-full sm:w-auto items-center justify-center gap-2 rounded-md px-5 py-2.5 font-display text-sm font-semibold text-slate-950 transition-transform hover:scale-[1.01] whitespace-nowrap shrink-0 cursor-pointer"
-                style={{ backgroundColor: template.accentColor }}
+                onClick={() => setDevice("desktop")}
+                aria-label="Desktop email preview"
+                className={`inline-flex items-center gap-1 rounded px-2 py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  device === "desktop"
+                    ? "bg-[var(--color-bg-surface)] text-[var(--color-text-primary)]"
+                    : "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
+                }`}
               >
-                <span>{template.ctaLabel}</span>
-                <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                <Monitor className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Desktop</span>
               </button>
-              <div className="font-mono text-[10px] text-slate-400 truncate">
-                Tracked destination: {renderedUrl}
-              </div>
+              <button
+                type="button"
+                onClick={() => setDevice("mobile")}
+                aria-label="Mobile email preview"
+                className={`inline-flex items-center gap-1 rounded px-2 py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  device === "mobile"
+                    ? "bg-[var(--color-bg-surface)] text-[var(--color-text-primary)]"
+                    : "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
+                }`}
+              >
+                <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Mobile</span>
+              </button>
             </div>
 
-            {/* Email Compliance Footer */}
-            <div className="border-t border-white/10 pt-4 text-[11px] leading-relaxed text-slate-400 space-y-1">
-              <div>{template.footerNote}</div>
-              <div>
-                Partner Desk · {ctx.city} Growth Network ·{" "}
-                <span className="underline decoration-slate-500">Unsubscribe in 1 click</span>
+            <button
+              type="button"
+              onClick={handleCopy}
+              className="inline-flex h-8 items-center gap-1.5 rounded border border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] px-2.5 font-mono text-xs text-[var(--color-text-primary)] hover:border-[var(--color-cyan)]/50 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {copied ? (
+                <Check className="h-3.5 w-3.5 text-[var(--color-success)]" aria-hidden="true" />
+              ) : (
+                <Copy className="h-3.5 w-3.5 text-[var(--color-cyan)]" aria-hidden="true" />
+              )}
+              {copied ? "Copied" : "Copy Email"}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {!hasActiveCampaign || !activeLead ? (
+        <div className="rounded-lg border border-dashed border-[var(--color-border-subtle)] bg-[var(--color-bg-primary)]/50 p-8 text-center space-y-3">
+          <Mail className="mx-auto h-8 w-8 text-[var(--color-text-secondary)]" aria-hidden="true" />
+          <div className="font-display text-sm font-semibold text-[var(--color-text-primary)]">
+            No campaign active — complete Steps 1-3 to preview your sequence templates.
+          </div>
+          <p className="text-xs text-[var(--color-text-secondary)] max-w-md mx-auto">
+            Select an offer in Step 1, merge your leads in Step 2, and generate personalized emails
+            in Step 3 to preview real lead data, AI icebreakers, and your tracking link.
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+            <Link
+              to="/offer"
+              className="btn-outline px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
+            >
+              Step 1: Pick Offer
+              <ArrowRight className="h-3 w-3" aria-hidden="true" />
+            </Link>
+            <Link
+              to="/pipeline"
+              className="btn-gold px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
+            >
+              Step 3: Write Emails
+              <ArrowRight className="h-3 w-3" aria-hidden="true" />
+            </Link>
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Sequence Step Tabs */}
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            {SEQUENCE_STEPS.map((item) => {
+              const Icon = item.icon;
+              const active = item.id === selectedId;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setSelectedId(item.id)}
+                  className={`flex flex-col items-start rounded-md border p-3 text-left transition-all cursor-pointer ${
+                    active
+                      ? "border-[var(--color-cyan)]/60 bg-[var(--color-cyan)]/10 shadow-sm"
+                      : "border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)]/50 hover:bg-[var(--color-bg-elevated)]"
+                  }`}
+                >
+                  <div className="flex w-full items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-display text-sm font-semibold text-[var(--color-text-primary)]">
+                      <Icon
+                        className={`h-4 w-4 ${active ? "text-[var(--color-cyan)]" : "text-[var(--color-text-secondary)]"}`}
+                      />
+                      {item.label}
+                    </span>
+                    <span className="font-mono text-[10px] text-[var(--color-text-secondary)]">
+                      {activeLead.emailBodyByDay[item.id] ? "AI Generated" : `Day ${item.dayNum}`}
+                    </span>
+                  </div>
+                  <span className="mt-1 font-mono text-[10px] text-[var(--color-text-secondary)] truncate w-full">
+                    {item.delayLabel}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Live Email Canvas */}
+          <div className="rounded-lg border border-[var(--color-border-subtle)] bg-[var(--color-bg-primary)]/80 p-4 sm:p-6">
+            <div
+              className={`mx-auto transition-all duration-300 ${
+                device === "mobile" ? "max-w-[380px]" : "max-w-3xl"
+              }`}
+            >
+              {/* Inbox Metadata Header */}
+              <div className="rounded-t-lg border border-b-0 border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] px-4 py-3 space-y-1.5 font-mono text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-border-subtle)] pb-2">
+                  <div className="flex items-center gap-1.5">
+                    <span className="h-2.5 w-2.5 rounded-full bg-red-500/70" />
+                    <span className="h-2.5 w-2.5 rounded-full bg-amber-400/70" />
+                    <span className="h-2.5 w-2.5 rounded-full bg-emerald-400/70" />
+                    <span className="ml-2 text-[10px] uppercase tracking-wider text-[var(--color-text-secondary)]">
+                      {template.triggerBadge}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 text-[10px] tabular-nums text-[var(--color-cyan)]">
+                    <span>{leadPool.length} real leads in pool</span>
+                  </div>
+                </div>
+
+                <div className="grid gap-1 text-[11px]">
+                  <div className="flex items-baseline gap-2">
+                    <span className="w-16 shrink-0 text-[var(--color-text-secondary)]">From:</span>
+                    <span className="text-[var(--color-text-primary)] truncate">
+                      {activeSenderDisplay}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline gap-2">
+                    <span className="w-16 shrink-0 text-[var(--color-text-secondary)]">To:</span>
+                    <span className="text-[var(--color-cyan)] truncate">
+                      {activeLead.firstName} ({activeLead.email})
+                    </span>
+                  </div>
+                  <div className="flex items-baseline gap-2">
+                    <span className="w-16 shrink-0 text-[var(--color-text-secondary)]">
+                      Subject:
+                    </span>
+                    <span className="font-semibold text-[var(--color-text-primary)]">
+                      <span className="mr-1.5 text-[var(--color-gold)]">[{abVariant}]</span>
+                      {renderedSubject}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline gap-2">
+                    <span className="w-16 shrink-0 text-[var(--color-text-secondary)]">
+                      Preview:
+                    </span>
+                    <span className="text-[var(--color-text-secondary)] truncate">
+                      {renderedPreheader}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Rendered Email Card Body */}
+              <div className="rounded-b-lg border border-[var(--color-border-subtle)] bg-[#0f131b] p-5 sm:p-7 space-y-5 text-[var(--color-text-primary)] shadow-inner">
+                {/* Offer Header Banner */}
+                <div className="flex items-center justify-between border-b border-white/10 pb-4 gap-3">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-white/15 bg-white/5"
+                      style={{ color: template.accentColor }}
+                    >
+                      <Sparkles className="h-4 w-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="font-display text-xs font-semibold tracking-wide text-white truncate">
+                        {realOfferName || "Active Campaign Offer"}
+                      </div>
+                      <div className="font-mono text-[9px] uppercase tracking-widest text-slate-400">
+                        {template.eyebrow}
+                      </div>
+                    </div>
+                  </div>
+                  {realOfferPayout > 0 && (
+                    <span className="rounded border border-white/10 bg-white/5 px-2 py-0.5 font-mono text-[10px] text-[var(--color-gold)] shrink-0 tabular-nums">
+                      ${realOfferPayout.toFixed(2)} {realOfferType}
+                    </span>
+                  )}
+                </div>
+
+                {/* Real AI Icebreaker Callout */}
+                {resolvedIcebreaker && (
+                  <div className="rounded-md border border-[var(--color-cyan)]/35 bg-[var(--color-cyan)]/10 p-3 text-xs space-y-1">
+                    <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--color-cyan)]">
+                      AI Icebreaker (Last Pipeline Run)
+                    </div>
+                    <div className="text-slate-100 leading-relaxed">{resolvedIcebreaker}</div>
+                  </div>
+                )}
+
+                {/* Email Copy */}
+                <div className="space-y-3">
+                  <p className="text-sm text-slate-200">Hi {activeLead.firstName},</p>
+                  {renderedParagraphs.map((para, idx) => (
+                    <p key={idx} className="text-sm leading-relaxed text-slate-300">
+                      {para}
+                    </p>
+                  ))}
+                </div>
+
+                {/* Real Tracking Link CTA Preview */}
+                <div className="pt-1 space-y-2">
+                  {resolvedTrackingUrl ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          toast.info(`Live tracking destination: ${resolvedTrackingUrl}`)
+                        }
+                        className="inline-flex w-full sm:w-auto items-center justify-center gap-2 rounded-md px-5 py-2.5 font-display text-sm font-semibold text-slate-950 transition-transform hover:scale-[1.01] whitespace-nowrap shrink-0 cursor-pointer"
+                        style={{ backgroundColor: template.accentColor }}
+                      >
+                        <span>{template.ctaLabel}</span>
+                        <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                      <div className="flex items-center gap-1.5 font-mono text-[10px] text-slate-400 truncate">
+                        <Link2 className="h-3 w-3 shrink-0 text-[var(--color-cyan)]" />
+                        <span className="truncate">Tracking link: {resolvedTrackingUrl}</span>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="rounded border border-dashed border-white/15 px-3 py-2 font-mono text-[11px] text-slate-400">
+                      No tracking link configured on this offer yet — add your Affiliate Link in
+                      Step 1.
+                    </div>
+                  )}
+                </div>
+
+                {/* Email Compliance Footer */}
+                <div className="border-t border-white/10 pt-4 text-[11px] leading-relaxed text-slate-400 space-y-1">
+                  <div>{template.footerNote}</div>
+                  <div>
+                    {activeLead.company}
+                    {activeLead.city ? ` · ${activeLead.city}` : ""} ·{" "}
+                    <span className="underline decoration-slate-500">Unsubscribe in 1 click</span>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      </div>
+        </>
+      )}
     </section>
   );
 }

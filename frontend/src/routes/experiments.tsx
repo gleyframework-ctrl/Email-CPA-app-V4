@@ -32,6 +32,7 @@ import { HelpTip } from "@/components/HelpTip";
 import { SectionAudioExplainer } from "@/components/SectionAudioExplainer";
 import { Spinner } from "@/components/Spinner";
 import { useCampaign } from "@/context/CampaignContext";
+import { getDataMode, liveApiCall, type DataMode } from "@/lib/api";
 import { errMsg } from "@/lib/senders";
 import {
   autoEvaluateAndPromoteExperiments,
@@ -99,14 +100,66 @@ function CampaignExperimentsPage() {
   const [previewBatchSize, setPreviewBatchSize] = useState(10);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"all" | "comparison" | "manage">("all");
+  const [dataMode, setDataMode] = useState<DataMode>(() => getDataMode());
+  const isPracticeMode = dataMode === "demo";
 
   const loadAll = async () => {
     setLoading(true);
     try {
+      const mode = getDataMode();
+      setDataMode(mode);
       const res = await listExperiments();
-      const { experiments: evaluated, promoted } = await autoEvaluateAndPromoteExperiments(
-        res.experiments,
-      );
+      let items = res.experiments;
+
+      if (mode !== "demo" && items.length > 0) {
+        try {
+          const cid = state.campaignId?.trim() || items[0]?.id || "all";
+          const track = await liveApiCall<{
+            events?: Array<{
+              type?: string;
+              variant?: string;
+              campaign_id?: string;
+              count?: number;
+            }>;
+          }>("GET", `/api/tracking/${encodeURIComponent(cid)}`);
+          const events = Array.isArray(track?.events) ? track.events : [];
+          if (events.length > 0) {
+            items = items.map((exp) => {
+              const matching = events.filter(
+                (ev) => !ev.campaign_id || ev.campaign_id === exp.id || ev.campaign_id === cid,
+              );
+              let liveOpensA = 0;
+              let liveOpensB = 0;
+              let liveClicksA = 0;
+              let liveClicksB = 0;
+              for (const ev of matching) {
+                const v = String(ev.variant ?? "")
+                  .trim()
+                  .toUpperCase();
+                const cnt = Math.max(1, Number(ev.count ?? 1) || 1);
+                if (ev.type === "open") {
+                  if (v === "B") liveOpensB += cnt;
+                  else if (v === "A") liveOpensA += cnt;
+                } else if (ev.type === "click") {
+                  if (v === "B") liveClicksB += cnt;
+                  else if (v === "A") liveClicksA += cnt;
+                }
+              }
+              return {
+                ...exp,
+                opens_a: Math.max(exp.opens_a, liveOpensA),
+                opens_b: Math.max(exp.opens_b, liveOpensB),
+                clicks_a: Math.max(exp.clicks_a, liveClicksA),
+                clicks_b: Math.max(exp.clicks_b, liveClicksB),
+              };
+            });
+          }
+        } catch {
+          /* live tracking fetch optional when no campaign active */
+        }
+      }
+
+      const { experiments: evaluated, promoted } = await autoEvaluateAndPromoteExperiments(items);
       setExperiments(evaluated);
       setSyncSource(res.source);
       setHeatmapExpId((prev) =>
@@ -125,6 +178,13 @@ function CampaignExperimentsPage() {
 
   useEffect(() => {
     loadAll();
+    const onModeChange = () => {
+      setDataMode(getDataMode());
+      void loadAll();
+    };
+    window.addEventListener("ie-data-mode-change", onModeChange);
+    return () => window.removeEventListener("ie-data-mode-change", onModeChange);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -370,11 +430,18 @@ function CampaignExperimentsPage() {
     }),
     [state.subjectA, state.subjectB],
   );
-  const heatmapExp = useMemo(
-    () =>
-      experiments.find((e) => e.id === heatmapExpId) ?? experiments[0] ?? sampleFallbackExperiment,
-    [experiments, heatmapExpId, sampleFallbackExperiment],
-  );
+  const heatmapExp = useMemo(() => {
+    if (isPracticeMode) {
+      return (
+        experiments.find((e) => e.id === heatmapExpId) ?? experiments[0] ?? sampleFallbackExperiment
+      );
+    }
+    const selected = experiments.find((e) => e.id === heatmapExpId);
+    if (selected && (selected.clicks_a ?? 0) + (selected.clicks_b ?? 0) > 0) {
+      return selected;
+    }
+    return experiments.find((e) => (e.clicks_a ?? 0) + (e.clicks_b ?? 0) > 0) ?? null;
+  }, [isPracticeMode, experiments, heatmapExpId, sampleFallbackExperiment]);
   const sampleEmailBody = useMemo(() => {
     const first = state.emails?.[0] as { email_body?: unknown } | undefined;
     return typeof first?.email_body === "string" ? first.email_body : undefined;
@@ -486,6 +553,7 @@ function CampaignExperimentsPage() {
             subjectBHint={state.subjectB}
             selectedHeatmapId={heatmapExp?.id}
             onSelectExperiment={(id) => setHeatmapExpId(id)}
+            isPracticeMode={isPracticeMode}
           />
         )}
 
@@ -1015,17 +1083,20 @@ function CampaignExperimentsPage() {
                           </td>
                           <td className="px-4 py-3 text-right">
                             <div className="inline-flex items-center justify-end gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => setHeatmapExpId(exp.id)}
-                                className={`rounded border px-2.5 py-1 text-xs font-mono inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors ${
-                                  isHeatmap
-                                    ? "border-[var(--color-gold)] text-[var(--color-gold)] bg-[var(--color-gold)]/10"
-                                    : "border-[var(--color-border-subtle)] text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)]"
-                                }`}
-                              >
-                                <MousePointerClick className="h-3 w-3" /> Heatmap
-                              </button>
+                              {(isPracticeMode ||
+                                (exp.clicks_a ?? 0) + (exp.clicks_b ?? 0) > 0) && (
+                                <button
+                                  type="button"
+                                  onClick={() => setHeatmapExpId(exp.id)}
+                                  className={`rounded border px-2.5 py-1 text-xs font-mono inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors ${
+                                    isHeatmap
+                                      ? "border-[var(--color-gold)] text-[var(--color-gold)] bg-[var(--color-gold)]/10"
+                                      : "border-[var(--color-border-subtle)] text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)]"
+                                  }`}
+                                >
+                                  <MousePointerClick className="h-3 w-3" /> Heatmap
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => setPreviewExpId(isPreview ? null : exp.id)}
@@ -1148,8 +1219,15 @@ function CampaignExperimentsPage() {
           </div>
         )}
 
-        {/* A/B Test Results Click Heatmap Overlay */}
-        <ExperimentClickHeatmap experiment={heatmapExp} sampleBody={sampleEmailBody} />
+        {/* A/B Test Results Click Heatmap Overlay (Practice Mode or real tracked clicks only) */}
+        {heatmapExp &&
+          (isPracticeMode || (heatmapExp.clicks_a ?? 0) + (heatmapExp.clicks_b ?? 0) > 0) && (
+            <ExperimentClickHeatmap
+              experiment={heatmapExp}
+              sampleBody={sampleEmailBody}
+              isPracticeMode={isPracticeMode}
+            />
+          )}
       </div>
     </AppShell>
   );

@@ -375,21 +375,43 @@ function AgentCommandCenterPage() {
         {activeTab === "simulator" && (
           <div className="space-y-6">
             <AgentProfitSimulator
-              initialCpaPayout={state.offerPayout || 1250}
+              initialCpaPayout={state.offerPayout || 5}
               onApplyMissionPrompt={(promptText) => {
                 setActiveTab("command");
                 handleSendCommand(promptText);
                 window.scrollTo({ top: 0, behavior: "smooth" });
               }}
             />
-            <AgentStrategyPanel
-              openRate={49.6}
-              clickRate={18.4}
-              replyRate={4.8}
-              conversionRate={5.5}
-              roiPct={310}
-              campaignId={state.jobId || undefined}
-            />
+            {(() => {
+              const campCount = campaigns.length;
+              const avgOpen =
+                campCount > 0
+                  ? campaigns.reduce((sum, c) => sum + (c.openRatePct || 0), 0) / campCount
+                  : 0;
+              const avgClick =
+                campCount > 0
+                  ? campaigns.reduce(
+                      (sum, c) => sum + Math.max(c.abTest?.ctrA || 0, c.abTest?.ctrB || 0),
+                      0,
+                    ) / campCount
+                  : 0;
+              const totalSent = campaigns.reduce((sum, c) => sum + (c.sentToday || 0), 0);
+              const totalReplies = campaigns.reduce(
+                (sum, c) => sum + (c.replyCounts?.total || 0),
+                0,
+              );
+              const replyRate = totalSent > 0 ? (totalReplies / totalSent) * 100 : 0;
+              return (
+                <AgentStrategyPanel
+                  openRate={Number(avgOpen.toFixed(1))}
+                  clickRate={Number(avgClick.toFixed(1))}
+                  replyRate={Number(replyRate.toFixed(1))}
+                  conversionRate={0}
+                  roiPct={verifiedRevenueUsd > 0 ? 100 : 0}
+                  campaignId={state.jobId || campaigns[0]?.id || undefined}
+                />
+              );
+            })()}
           </div>
         )}
 

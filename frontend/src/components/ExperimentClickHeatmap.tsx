@@ -101,6 +101,7 @@ function distributeClicks(
   sent: number,
   weights: Record<HeatmapElementId, number>,
   explicit?: Record<string, number>,
+  allowSampleFallback = false,
 ): Record<HeatmapElementId, number> {
   const out = {} as Record<HeatmapElementId, number>;
   if (explicit && Object.keys(explicit).length > 0) {
@@ -110,13 +111,26 @@ function distributeClicks(
     return out;
   }
 
+  if (totalClicks <= 0 && !allowSampleFallback) {
+    for (const el of TRACKED_ELEMENTS) {
+      out[el.id] = 0;
+    }
+    return out;
+  }
+
   const effectiveTotal = totalClicks > 0 ? totalClicks : Math.max(24, Math.round(sent * 0.08));
   let allocated = 0;
   TRACKED_ELEMENTS.forEach((el, idx) => {
     if (idx === TRACKED_ELEMENTS.length - 1) {
-      out[el.id] = Math.max(1, effectiveTotal - allocated);
+      out[el.id] = Math.max(0, effectiveTotal - allocated);
     } else {
-      const val = Math.max(1, Math.round(effectiveTotal * weights[el.id]));
+      const val = Math.min(
+        Math.max(0, effectiveTotal - allocated),
+        Math.max(
+          effectiveTotal >= TRACKED_ELEMENTS.length ? 1 : 0,
+          Math.round(effectiveTotal * weights[el.id]),
+        ),
+      );
       out[el.id] = val;
       allocated += val;
     }
@@ -170,9 +184,14 @@ function thermalColors(heat: number): {
 interface ExperimentClickHeatmapProps {
   experiment: CampaignExperiment;
   sampleBody?: string;
+  isPracticeMode?: boolean;
 }
 
-export function ExperimentClickHeatmap({ experiment, sampleBody }: ExperimentClickHeatmapProps) {
+export function ExperimentClickHeatmap({
+  experiment,
+  sampleBody,
+  isPracticeMode = false,
+}: ExperimentClickHeatmapProps) {
   const [overlayEnabled, setOverlayEnabled] = useState(true);
   const [metricMode, setMetricMode] = useState<MetricMode>("share");
   const [variantFilter, setVariantFilter] = useState<VariantFilter>("both");
@@ -181,12 +200,12 @@ export function ExperimentClickHeatmap({ experiment, sampleBody }: ExperimentCli
   const hasLiveTelemetry = experiment.clicks_a > 0 || experiment.clicks_b > 0;
 
   const { statsA, statsB } = useMemo(() => {
-    const sentA = experiment.sent_a > 0 ? experiment.sent_a : 250;
-    const sentB = experiment.sent_b > 0 ? experiment.sent_b : 250;
-    const opensA = experiment.opens_a > 0 ? experiment.opens_a : 114;
-    const opensB = experiment.opens_b > 0 ? experiment.opens_b : 138;
-    const rawClicksA = experiment.clicks_a > 0 ? experiment.clicks_a : 38;
-    const rawClicksB = experiment.clicks_b > 0 ? experiment.clicks_b : 54;
+    const sentA = isPracticeMode && experiment.sent_a <= 0 ? 250 : experiment.sent_a;
+    const sentB = isPracticeMode && experiment.sent_b <= 0 ? 250 : experiment.sent_b;
+    const opensA = isPracticeMode && experiment.opens_a <= 0 ? 114 : experiment.opens_a;
+    const opensB = isPracticeMode && experiment.opens_b <= 0 ? 138 : experiment.opens_b;
+    const rawClicksA = isPracticeMode && experiment.clicks_a <= 0 ? 38 : experiment.clicks_a;
+    const rawClicksB = isPracticeMode && experiment.clicks_b <= 0 ? 54 : experiment.clicks_b;
 
     const weightsA = Object.fromEntries(TRACKED_ELEMENTS.map((e) => [e.id, e.weightA])) as Record<
       HeatmapElementId,
@@ -197,17 +216,23 @@ export function ExperimentClickHeatmap({ experiment, sampleBody }: ExperimentCli
       number
     >;
 
-    const countsA = distributeClicks(rawClicksA, sentA, weightsA, experiment.element_clicks_a);
-    const countsB = distributeClicks(rawClicksB, sentB, weightsB, experiment.element_clicks_b);
+    const countsA = distributeClicks(
+      rawClicksA,
+      sentA,
+      weightsA,
+      experiment.element_clicks_a,
+      isPracticeMode,
+    );
+    const countsB = distributeClicks(
+      rawClicksB,
+      sentB,
+      weightsB,
+      experiment.element_clicks_b,
+      isPracticeMode,
+    );
 
-    const sumA = Math.max(
-      1,
-      Object.values(countsA).reduce((s, n) => s + n, 0),
-    );
-    const sumB = Math.max(
-      1,
-      Object.values(countsB).reduce((s, n) => s + n, 0),
-    );
+    const sumA = Object.values(countsA).reduce((s, n) => s + n, 0);
+    const sumB = Object.values(countsB).reduce((s, n) => s + n, 0);
 
     const globalMaxClicks = Math.max(1, ...Object.values(countsA), ...Object.values(countsB));
 
@@ -227,8 +252,8 @@ export function ExperimentClickHeatmap({ experiment, sampleBody }: ExperimentCli
           label: meta.label,
           region: meta.region,
           clicks,
-          sharePct: Math.round((clicks / sum) * 100),
-          ctrPct: Number(((clicks / Math.max(1, sent)) * 100).toFixed(1)),
+          sharePct: sum > 0 ? Math.round((clicks / sum) * 100) : 0,
+          ctrPct: sent > 0 ? Number(((clicks / sent) * 100).toFixed(1)) : 0,
           heat: clicks / globalMaxClicks,
         };
       }
@@ -238,7 +263,7 @@ export function ExperimentClickHeatmap({ experiment, sampleBody }: ExperimentCli
         sent,
         opens,
         totalClicks: sum,
-        overallCtr: Number(((sum / Math.max(1, sent)) * 100).toFixed(1)),
+        overallCtr: sent > 0 ? Number(((sum / sent) * 100).toFixed(1)) : 0,
         elements,
       };
     };
@@ -247,7 +272,7 @@ export function ExperimentClickHeatmap({ experiment, sampleBody }: ExperimentCli
       statsA: buildStats("A", experiment.subject_a, sentA, opensA, countsA, sumA),
       statsB: buildStats("B", experiment.subject_b, sentB, opensB, countsB, sumB),
     };
-  }, [experiment]);
+  }, [experiment, isPracticeMode]);
 
   const sortedComparison = useMemo(() => {
     return [...TRACKED_ELEMENTS]
@@ -275,6 +300,10 @@ export function ExperimentClickHeatmap({ experiment, sampleBody }: ExperimentCli
     }
     return "Noticed your team is expanding outbound acquisition this quarter. We helped similar B2B operators lift qualified conversions by 34% in under three weeks.";
   }, [sampleBody]);
+
+  if (!isPracticeMode && !hasLiveTelemetry) {
+    return null;
+  }
 
   const renderOverlayWrapper = (
     stat: ElementStat,
@@ -434,7 +463,7 @@ export function ExperimentClickHeatmap({ experiment, sampleBody }: ExperimentCli
             {renderOverlayWrapper(
               stats.elements.calendar_ps_link,
               <div className="px-2 py-1.5 text-xs text-[var(--color-text-secondary)]">
-                Best, Alex Rivera ·{" "}
+                Best, Your Campaign Desk ·{" "}
                 <span className="text-[var(--color-cyan)] underline underline-offset-2">
                   P.S. Grab a 10-min slot this week if you want custom numbers
                 </span>

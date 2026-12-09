@@ -63,9 +63,9 @@ function SettingsPage() {
       const data = await liveApiCall<HealthStatus>("GET", "/api/health");
       setHealthResult({
         ok: true,
-        msg: `Connected (${cleaned}) · PocketBase: ${data.pocketbase ?? "ok"} · Groq: ${
-          data.groq_configured ? "Ready" : "Missing key in .env"
-        }`,
+        msg: `Connected (${cleaned || "built-in Node.js API"}) · PocketBase: ${
+          data.pocketbase ?? "ok"
+        } · Groq: ${data.groq_configured ? "Ready" : "Missing key in .env"}`,
       });
     } catch (err) {
       setHealthResult({
@@ -118,7 +118,7 @@ function SettingsPage() {
               <input
                 type="url"
                 className={inputCls}
-                placeholder="http://107.173.41.13:8080"
+                placeholder="Built-in API (same-origin) or http://YOUR_VPS_IP:8080"
                 value={backendUrl}
                 onChange={(e) => setBackendUrl(e.target.value)}
                 aria-label="FastAPI Backend URL"

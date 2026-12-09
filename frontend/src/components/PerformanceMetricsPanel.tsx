@@ -67,21 +67,19 @@ export function PerformanceMetricsPanel({
     let runningRevenue = 0;
 
     return slice.map((point, idx) => {
-      // Derive daily send volume, reply engagement, and CPA conversions deterministically
-      // from each day's measured opens & clicks so every timeframe reacts dynamically.
-      const estimatedSends = Math.max(24, Math.round(point.opens * 2.25));
+      const hasActivity = point.opens > 0 || point.clicks > 0;
+      const estimatedSends = hasActivity ? Math.max(1, Math.round(point.opens * 2.25)) : 0;
       const replyShare = replyRate > 0 ? Math.min(0.45, replyRate / 100 + 0.08) : 0.14;
-      const estimatedReplies = Math.max(
-        point.clicks > 0 ? 1 : 0,
-        Math.round(point.clicks * (0.28 + replyShare * 0.4)),
-      );
+      const estimatedReplies = hasActivity
+        ? Math.max(point.clicks > 0 ? 1 : 0, Math.round(point.clicks * (0.28 + replyShare * 0.4)))
+        : 0;
       const conversionFactor = 0.22 + ((idx % 4) * 0.03 + (point.ctor > 28 ? 0.05 : 0));
       const conversions =
         point.clicks > 0 ? Math.max(0, Math.round(estimatedReplies * conversionFactor)) : 0;
 
-      const revenue = conversions * cpaPayout;
+      const revenue = Math.round(conversions * cpaPayout * 100) / 100;
       runningRevenue += revenue;
-      const sendCost = Math.max(12, Math.round(estimatedSends * 0.42));
+      const sendCost = estimatedSends > 0 ? Math.round(estimatedSends * 0.42) : 0;
       const netProfit = revenue - sendCost;
       const roiPct = sendCost > 0 ? Math.round(((revenue - sendCost) / sendCost) * 100) : 0;
 

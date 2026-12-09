@@ -40,9 +40,10 @@ export function OptimalSendTimePanel({ events, isLiveCampaign }: OptimalSendTime
   const [timezone, setTimezone] = useState<TimezoneMode>("local");
 
   const analysisEvents = useMemo(
-    () => (isLiveCampaign && events.length > 0 ? events : buildBaselineHistoricalEvents()),
+    () => (isLiveCampaign ? events : buildBaselineHistoricalEvents()),
     [isLiveCampaign, events],
   );
+  const hasSignals = analysisEvents.length > 0;
 
   const recommendation = useMemo(
     () => analyzeOptimalSendTime(analysisEvents, { goal, timezone }),
@@ -50,6 +51,7 @@ export function OptimalSendTimePanel({ events, isLiveCampaign }: OptimalSendTime
   );
 
   const handleSaveWindow = (goToWarmup = false) => {
+    if (!hasSignals) return;
     const saved = saveOptimalSendWindow(recommendation);
     toast.success(
       `Optimal trigger window saved (${saved.windowStartTime}–${saved.windowEndTime} ${saved.timezoneName})`,
@@ -58,6 +60,20 @@ export function OptimalSendTimePanel({ events, isLiveCampaign }: OptimalSendTime
       navigate({ to: "/warmup" });
     }
   };
+
+  if (isLiveCampaign && !hasSignals) {
+    return (
+      <section className="rounded-md border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)]/80 p-5 space-y-2">
+        <div className="flex items-center gap-2">
+          <Clock className="h-4 w-4 text-[var(--color-gold)]" aria-hidden="true" />
+          <h3 className="font-display font-semibold">Best Time to Send</h3>
+        </div>
+        <div className="rounded-md border border-dashed border-[var(--color-border-subtle)] bg-[var(--color-bg-primary)]/40 p-6 text-center text-xs text-[var(--color-text-secondary)]">
+          No data yet — send your first wave to calculate optimal send times.
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section className="rounded-md border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)]/80 p-5 space-y-5">
@@ -70,7 +86,7 @@ export function OptimalSendTimePanel({ events, isLiveCampaign }: OptimalSendTime
           </div>
           <p className="mt-1 font-mono text-xs text-[var(--color-text-secondary)] tabular-nums">
             Finds the hours when people open and reply most ·{" "}
-            {isLiveCampaign && events.length > 0
+            {isLiveCampaign
               ? `Based on ${recommendation.totalSignals} live actions`
               : `21-day history (${recommendation.totalSignals} actions)`}
           </p>

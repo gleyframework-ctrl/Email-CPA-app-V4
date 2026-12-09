@@ -76,11 +76,11 @@ export interface ComparisonOverlayPoint extends Record<string, unknown> {
   roiTrendPct: number;
 }
 
-export const DEFAULT_ROI_ALERT_THRESHOLD_PCT = 8000;
+export const DEFAULT_ROI_ALERT_THRESHOLD_PCT = 150;
 
 export const DEFAULT_SIMULATOR_INPUTS: ProfitSimulatorInputs = {
-  cpaPayout: 1250,
-  upsellLtv: 350,
+  cpaPayout: 5,
+  upsellLtv: 0,
   monthlyVolume: 5000,
   openRatePct: 44,
   ctrPct: 10.5,
@@ -469,7 +469,7 @@ function sanitizeSimulatorInputs(
   };
 
   return {
-    cpaPayout: num(r.cpaPayout, fallback.cpaPayout, 50, 5000),
+    cpaPayout: num(r.cpaPayout, fallback.cpaPayout, 1, 5000),
     upsellLtv: num(r.upsellLtv, fallback.upsellLtv, 0, 2500),
     monthlyVolume: num(r.monthlyVolume, fallback.monthlyVolume, 500, 50000),
     openRatePct: num(r.openRatePct, fallback.openRatePct, 10, 75),

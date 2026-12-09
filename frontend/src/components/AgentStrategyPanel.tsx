@@ -130,8 +130,7 @@ const DEFAULT_RULES: StrategyRule[] = [
     action: "dispatch_promo_hot_leads",
     mode: "supervised",
     enabled: true,
-    triggerCount: 1,
-    lastTriggeredAt: "Today · Baseline check",
+    triggerCount: 0,
   },
 ];
 

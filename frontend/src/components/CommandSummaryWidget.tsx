@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import {
   CheckCircle2,
@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { useCampaign } from "@/context/CampaignContext";
+import { getDataMode, type DataMode } from "@/lib/api";
 import { seedCompleteDemoWorkspace } from "@/lib/demo/server";
 
 type StageTone = "complete" | "active" | "error" | "idle";
@@ -29,7 +30,15 @@ interface StageCardItem {
 
 export function CommandSummaryWidget() {
   const { state, setState } = useCampaign();
+  const [dataMode, setDataMode] = useState<DataMode>(() => getDataMode());
   const [seeding, setSeeding] = useState(false);
+
+  useEffect(() => {
+    const sync = () => setDataMode(getDataMode());
+    sync();
+    window.addEventListener("ie-data-mode-change", sync);
+    return () => window.removeEventListener("ie-data-mode-change", sync);
+  }, []);
 
   const emailCount = Array.isArray(state.emails) ? state.emails.length : 0;
   const matchedCount = state.mergeResult?.matched ?? 0;
@@ -44,6 +53,8 @@ export function CommandSummaryWidget() {
   const pipelineDone = Boolean(state.jobId) && emailCount > 0;
   const pipelineActive = Boolean(state.jobId) && emailCount === 0;
   const resultsDone = emailCount > 0;
+  const payout = Math.max(0, Number(state.offerPayout) || 0);
+  const offerType = state.offerType || "CPA";
 
   const stages: StageCardItem[] = [
     {
@@ -54,7 +65,9 @@ export function CommandSummaryWidget() {
       tone: offerDone ? "complete" : "idle",
       badgeText: offerDone ? "Ready" : "Not Set",
       kpiValue: offerDone
-        ? `$${(state.offerPayout || 1250).toLocaleString()} / Sale`
+        ? payout > 0
+          ? `$${payout.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${offerType}`
+          : `${offerType} Offer Ready`
         : "Pick an Offer",
       detailText: offerDone
         ? `${state.offerName || `Offer ${state.offerId?.slice(0, 8)}`}${state.subjectA && state.subjectB ? " · A/B Test" : ""}`
@@ -115,7 +128,9 @@ export function CommandSummaryWidget() {
       badgeText: resultsDone ? "Ready" : pipelineActive ? "Soon" : "Empty",
       kpiValue: resultsDone ? `${emailCount.toLocaleString()} Emails` : "0 Emails",
       detailText: resultsDone
-        ? `Est. value $${(Math.max(1, Math.round(emailCount * 0.02)) * (state.offerPayout || 1250)).toLocaleString()}`
+        ? payout > 0 && (state.landingConvRate || 0) > 0
+          ? `Est. value $${Math.round(emailCount * ((state.landingConvRate || 0) / 100) * payout).toLocaleString()}`
+          : "Ready for wave launch"
         : "Your written emails appear here",
     },
   ];
@@ -130,7 +145,7 @@ export function CommandSummaryWidget() {
         ...prev,
         offerId: seeded.offerId,
         offerName: seeded.offer.name,
-        offerPayout: seeded.offer.payout ?? 1250,
+        offerPayout: seeded.offer.payout ?? 5,
         offerNiche: seeded.offer.niche,
         subjectA: seeded.subjectA,
         subjectB: seeded.subjectB,
@@ -170,7 +185,7 @@ export function CommandSummaryWidget() {
           </span>
         </div>
 
-        {completedStages < 4 && (
+        {dataMode === "demo" && completedStages < 4 && (
           <button
             type="button"
             onClick={handleQuickPopulate}

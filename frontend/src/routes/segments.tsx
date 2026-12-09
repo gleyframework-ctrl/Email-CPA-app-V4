@@ -1,5 +1,5 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ArrowDownRight,
   ArrowRight,
@@ -21,15 +21,19 @@ import { toast } from "sonner";
 import { AppShell } from "@/components/AppShell";
 import { HelpTip } from "@/components/HelpTip";
 import { SectionAudioExplainer } from "@/components/SectionAudioExplainer";
+import { Spinner } from "@/components/Spinner";
 import { useCampaign } from "@/context/CampaignContext";
+import { getDataMode, liveApiCall, type DataMode } from "@/lib/api";
 import {
   buildBaselineSegmentLeads,
   downloadPriorityListCsv,
   moveContactSegment,
+  replaceLiveSmartSegments,
   saveSmartSegmentConfig,
   simulateHighIntentActivityBurst,
   syncSmartSegmentsFromActivity,
   useSmartSegments,
+  type SegmentLeadInput,
 } from "@/lib/smartSegments";
 
 export const Route = createFileRoute("/segments")({
@@ -47,11 +51,201 @@ export const Route = createFileRoute("/segments")({
   component: SmartSegmentsPage,
 });
 
+interface LiveLeadRecord {
+  id?: string;
+  email?: string;
+  first_name?: string;
+  last_name?: string;
+  company?: string;
+  sequence_status?: string;
+  open_count?: number;
+  opens?: number;
+  click_count?: number;
+  clicks?: number;
+  reply_count?: number;
+  replies?: number;
+  updated?: string;
+  created?: string;
+}
+
+interface LiveTrackingEvent {
+  lead_email?: string;
+  email?: string;
+  event_type?: string;
+  created?: string;
+  timestamp?: string;
+}
+
+interface LiveReplyEvent {
+  lead_email?: string;
+  email?: string;
+  from_email?: string;
+  created?: string;
+  timestamp?: string;
+}
+
 function SmartSegmentsPage() {
   const { state } = useCampaign();
   const { contacts, priorityContacts, standardContacts, config, events } = useSmartSegments();
+  const [dataMode, setDataMode] = useState<DataMode>(() => getDataMode());
+  const [liveSyncing, setLiveSyncing] = useState(false);
   const [search, setSearch] = useState("");
   const [activeTab, setActiveTab] = useState<"priority" | "standard">("priority");
+
+  useEffect(() => {
+    const syncMode = () => setDataMode(getDataMode());
+    syncMode();
+    window.addEventListener("ie-data-mode-change", syncMode);
+    return () => window.removeEventListener("ie-data-mode-change", syncMode);
+  }, []);
+
+  const syncLiveHotLeads = useCallback(
+    async (options?: { forceRun?: boolean; notify?: boolean }) => {
+      if (getDataMode() !== "live") return;
+      setLiveSyncing(true);
+      try {
+        const [leadsRes, campaignsRes, repliesRes] = await Promise.all([
+          liveApiCall<LiveLeadRecord[]>("GET", "/api/leads").catch(() => []),
+          liveApiCall<Array<{ id?: string; offerName?: string }>>("GET", "/api/campaigns").catch(
+            () => [],
+          ),
+          liveApiCall<{ ok?: boolean; processed?: number; replies?: LiveReplyEvent[] }>(
+            "POST",
+            "/api/replies/poll",
+            {},
+          ).catch(() => ({ replies: [] })),
+        ]);
+
+        const campaignIds = Array.from(
+          new Set(
+            [
+              state.campaignId,
+              ...(Array.isArray(campaignsRes) ? campaignsRes.map((c) => c.id || "") : []),
+              "all",
+            ]
+              .map((id) => String(id || "").trim())
+              .filter(Boolean),
+          ),
+        );
+
+        const trackingResults = await Promise.allSettled(
+          campaignIds.map((cid) =>
+            liveApiCall<{ events?: LiveTrackingEvent[] }>(
+              "GET",
+              `/api/tracking/${encodeURIComponent(cid)}`,
+            ),
+          ),
+        );
+
+        const signalMap = new Map<
+          string,
+          { opens: number; clicks: number; replies: number; latest: string }
+        >();
+
+        const bump = (
+          emailRaw: unknown,
+          field: "opens" | "clicks" | "replies",
+          timestampRaw: unknown,
+        ) => {
+          const email = String(emailRaw || "")
+            .trim()
+            .toLowerCase();
+          if (!email) return;
+          const prev = signalMap.get(email) ?? { opens: 0, clicks: 0, replies: 0, latest: "" };
+          const ts = String(timestampRaw || "").trim();
+          signalMap.set(email, {
+            opens: prev.opens + (field === "opens" ? 1 : 0),
+            clicks: prev.clicks + (field === "clicks" ? 1 : 0),
+            replies: prev.replies + (field === "replies" ? 1 : 0),
+            latest: ts && ts > prev.latest ? ts : prev.latest,
+          });
+        };
+
+        for (const res of trackingResults) {
+          if (res.status !== "fulfilled") continue;
+          const evs = Array.isArray(res.value?.events) ? res.value.events : [];
+          for (const ev of evs) {
+            const kind = String(ev.event_type || "").toLowerCase();
+            const email = ev.lead_email || ev.email;
+            const ts = ev.created || ev.timestamp;
+            if (kind === "open" || kind === "opened") bump(email, "opens", ts);
+            else if (kind === "click" || kind === "clicked") bump(email, "clicks", ts);
+            else if (kind === "reply" || kind === "replied") bump(email, "replies", ts);
+          }
+        }
+
+        const polledReplies = Array.isArray(repliesRes?.replies) ? repliesRes.replies : [];
+        for (const rep of polledReplies) {
+          bump(
+            rep.lead_email || rep.email || rep.from_email,
+            "replies",
+            rep.created || rep.timestamp,
+          );
+        }
+
+        const engagedLeads: SegmentLeadInput[] = [];
+        for (const row of Array.isArray(leadsRes) ? leadsRes : []) {
+          const email = String(row.email || "")
+            .trim()
+            .toLowerCase();
+          if (!email) continue;
+          const tracked = signalMap.get(email);
+          const rowReplies =
+            Number(row.reply_count ?? row.replies ?? 0) ||
+            (String(row.sequence_status || "")
+              .toLowerCase()
+              .startsWith("replied")
+              ? 1
+              : 0);
+          const opens = Math.max(Number(row.open_count ?? row.opens ?? 0), tracked?.opens ?? 0);
+          const clicks = Math.max(Number(row.click_count ?? row.clicks ?? 0), tracked?.clicks ?? 0);
+          const replies = Math.max(rowReplies, tracked?.replies ?? 0);
+          if (opens <= 0 && clicks <= 0 && replies <= 0) continue;
+
+          engagedLeads.push({
+            email,
+            opens,
+            clicks,
+            replies,
+            latest:
+              tracked?.latest || String(row.updated || row.created || new Date().toISOString()),
+          });
+        }
+
+        const result = replaceLiveSmartSegments(engagedLeads, config, {
+          sourceCampaign: state.offerName || "Live Campaign",
+          forceRun: options?.forceRun,
+        });
+
+        if (options?.notify) {
+          if (result.newlyPromoted.length > 0) {
+            toast.success(
+              `Promoted ${result.newlyPromoted.length} lead${result.newlyPromoted.length === 1 ? "" : "s"} into Priority.`,
+            );
+          } else if (result.contacts.length === 0) {
+            toast.info("No engagement signals recorded yet across your live leads.");
+          } else {
+            toast.info(
+              `Evaluated ${result.contacts.length} engaged leads — ${result.totalPriority} in Priority.`,
+            );
+          }
+        }
+      } catch (err) {
+        if (options?.notify) {
+          toast.error(err instanceof Error ? err.message : "Failed to sync live leads.");
+        }
+      } finally {
+        setLiveSyncing(false);
+      }
+    },
+    [config, state.campaignId, state.offerName],
+  );
+
+  useEffect(() => {
+    if (dataMode === "live") {
+      void syncLiveHotLeads({ forceRun: true });
+    }
+  }, [dataMode, syncLiveHotLeads]);
 
   const filteredContacts = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -72,7 +266,12 @@ function SmartSegmentsPage() {
     );
   }, [priorityContacts]);
 
-  const handleRunSync = () => {
+  const handleRunSync = async () => {
+    if (dataMode === "live") {
+      await syncLiveHotLeads({ forceRun: true, notify: true });
+      return;
+    }
+
     const seedInput =
       contacts.length > 0
         ? contacts.map((c) => ({
@@ -100,6 +299,7 @@ function SmartSegmentsPage() {
   };
 
   const handleSimulateSpike = () => {
+    if (dataMode !== "demo") return;
     const result = simulateHighIntentActivityBurst(config);
     if (result.newlyPromoted.length > 0) {
       const top = result.newlyPromoted[0];
@@ -217,18 +417,28 @@ function SmartSegmentsPage() {
               </div>
               <button
                 type="button"
-                onClick={handleRunSync}
-                className="rounded border border-[var(--color-border-subtle)] px-3 py-1.5 text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                onClick={() => {
+                  void handleRunSync();
+                }}
+                disabled={liveSyncing}
+                className="rounded border border-[var(--color-border-subtle)] px-3 py-1.5 text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)] disabled:opacity-60 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" /> Sort Lists Now
+                {liveSyncing ? (
+                  <Spinner className="h-3.5 w-3.5" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                )}{" "}
+                Sort Lists Now
               </button>
-              <button
-                type="button"
-                onClick={handleSimulateSpike}
-                className="rounded border border-[var(--color-gold)]/55 px-3 py-1.5 text-[var(--color-gold)] hover:bg-[var(--color-gold)]/10 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" /> Test Hot Lead Spike
-              </button>
+              {dataMode === "demo" && (
+                <button
+                  type="button"
+                  onClick={handleSimulateSpike}
+                  className="rounded border border-[var(--color-gold)]/55 px-3 py-1.5 text-[var(--color-gold)] hover:bg-[var(--color-gold)]/10 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Sparkles className="h-3.5 w-3.5" aria-hidden="true" /> Test Hot Lead Spike
+                </button>
+              )}
             </div>
           </div>
 
@@ -506,7 +716,13 @@ function SmartSegmentsPage() {
                       colSpan={5}
                       className="px-4 py-8 text-center font-sans text-sm text-[var(--color-text-secondary)]"
                     >
-                      No contacts match your current filter in this segment.
+                      {search.trim()
+                        ? "No contacts match your current filter in this segment."
+                        : dataMode === "live" && contacts.length === 0
+                          ? "No hot leads yet. Send your first wave to start tracking engagement signals."
+                          : activeTab === "priority"
+                            ? "No leads have qualified for Priority yet."
+                            : "No warming leads in your Standard list yet."}
                     </td>
                   </tr>
                 )}

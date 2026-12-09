@@ -5,8 +5,21 @@ export interface Offer {
   id: string;
   name: string;
   url: string;
+  tracking_url?: string;
   payout: number;
+  cpa_payout_usd?: number;
   niche: string;
+  network?: string;
+  offer_type?: string;
+  allowed_locations?: string;
+  target_country?: string;
+  daily_cap?: number;
+  network_epc?: number;
+  conversion_rate_pct?: number;
+  status?: string;
+  description?: string;
+  notes?: string;
+  offer_id_external?: string;
   landing_funnel_url?: string;
   landing_conv_rate?: number;
   upsell_payout?: number;
@@ -743,14 +756,15 @@ export function computeBatchPredictiveForecast(leads: Lead[], offer: Offer) {
     scores.length > 0 ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : 55;
   const expectedOpenRate = Math.min(0.68, Math.max(0.28, 0.24 + avgIntentScore * 0.0045));
   const expectedEmailCtr = Math.min(0.28, Math.max(0.08, 0.06 + avgIntentScore * 0.0022));
-  const landingConvRate = Math.min(0.45, Math.max(0.04, (offer.landing_conv_rate ?? 18.5) / 100));
-  const totalUnitValue = (offer.payout || 1250) + (offer.upsell_payout ?? 0);
-
-  const expectedClicks = Math.max(
-    1,
-    Math.round(leads.length * expectedOpenRate * expectedEmailCtr),
+  const landingConvRate = Math.min(
+    0.45,
+    Math.max(0.04, (offer.conversion_rate_pct ?? offer.landing_conv_rate ?? 18.5) / 100),
   );
-  const expectedConversions = Math.max(1, Math.round(expectedClicks * landingConvRate));
+  const totalUnitValue = (offer.cpa_payout_usd ?? offer.payout ?? 0) + (offer.upsell_payout ?? 0);
+
+  const expectedClicks =
+    leads.length === 0 ? 0 : Math.round(leads.length * expectedOpenRate * expectedEmailCtr);
+  const expectedConversions = leads.length === 0 ? 0 : Math.round(expectedClicks * landingConvRate);
   const expectedRevenue = expectedConversions * totalUnitValue;
 
   return {

@@ -185,22 +185,43 @@ export async function demoFetch(path: string, init?: RequestInit): Promise<Respo
   const p = rawPath.replace(/\/+$/, "") || "/";
 
   /* ------------------------------- offers ------------------------------- */
+  const parseDemoPayout = (raw: unknown): number => {
+    if (typeof raw === "number" && Number.isFinite(raw)) return Math.max(0, raw);
+    const m = /(\d+(?:,\d{3})*(?:\.\d+)?)/.exec(String(raw ?? ""));
+    return m ? Math.max(0, Number(m[1].replace(/,/g, "")) || 0) : 0;
+  };
+
   if (method === "GET" && p === "/api/offers") {
     return json({ offers: Object.values(getState().offers) });
   }
 
   if (method === "POST" && p === "/api/offers") {
     const id = newId("off");
+    const payout = parseDemoPayout(body.cpa_payout_usd ?? body.payout);
+    const trackingUrl = String(body.tracking_url ?? body.url ?? "");
+    const allowedLocations = String(body.allowed_locations ?? body.target_country ?? "US");
+    const convRate = Number(body.conversion_rate_pct ?? body.landing_conv_rate ?? 0) || 0;
     const offer: Offer = {
       id,
       name: String(body.name ?? ""),
-      url: String(body.url ?? ""),
-      payout: Number(body.payout ?? 0),
+      url: trackingUrl,
+      tracking_url: trackingUrl,
+      payout,
+      cpa_payout_usd: payout,
       niche: String(body.niche ?? ""),
+      network: String(body.network ?? "MaxBounty"),
+      offer_type: String(body.offer_type ?? "CPL").toUpperCase(),
+      allowed_locations: allowedLocations,
+      target_country: allowedLocations,
+      daily_cap: Number(body.daily_cap ?? 0) || 0,
+      network_epc: Number(body.network_epc ?? 0) || 0,
+      conversion_rate_pct: convRate,
+      landing_conv_rate: convRate,
+      status: String(body.status ?? "Active"),
+      description: String(body.description ?? body.notes ?? ""),
+      notes: String(body.notes ?? ""),
+      offer_id_external: String(body.offer_id_external ?? ""),
       ...(body.landing_funnel_url ? { landing_funnel_url: String(body.landing_funnel_url) } : {}),
-      ...(body.landing_conv_rate !== undefined
-        ? { landing_conv_rate: Number(body.landing_conv_rate) }
-        : {}),
       ...(body.upsell_payout !== undefined ? { upsell_payout: Number(body.upsell_payout) } : {}),
       ...(body.lead_magnet ? { lead_magnet: String(body.lead_magnet) } : {}),
       ...(body.traffic_angle ? { traffic_angle: String(body.traffic_angle) } : {}),
@@ -210,13 +231,280 @@ export async function demoFetch(path: string, init?: RequestInit): Promise<Respo
     return json(offer);
   }
 
-  const offerDelete = /^\/api\/offers\/([^/]+)$/.exec(p);
-  if (method === "DELETE" && offerDelete) {
-    const state = getState();
-    if (!state.offers[offerDelete[1]]) return notFound("Offer not found");
-    delete state.offers[offerDelete[1]];
+  if (method === "POST" && p === "/api/offers/cleanup") {
+    const st = getState();
+    let deletedCount = 0;
+    const kept: Offer[] = [];
+    for (const [id, off] of Object.entries(st.offers)) {
+      const niche = String(off.niche ?? "")
+        .trim()
+        .toLowerCase();
+      const payout = parseDemoPayout(off.cpa_payout_usd ?? off.payout);
+      const offerType = String(off.offer_type ?? "").trim();
+      if ((niche === "" || niche === "general") && payout === 0 && offerType === "") {
+        delete st.offers[id];
+        deletedCount += 1;
+      } else {
+        kept.push(off);
+      }
+    }
     save();
-    return json({ deleted: true, id: offerDelete[1] });
+    return json({
+      deleted_count: deletedCount,
+      kept_count: kept.length,
+      kept_examples: kept.slice(0, 5),
+    });
+  }
+
+  if (method === "POST" && p === "/api/offers/import-pds") {
+    let csvText = "";
+    if (typeof FormData !== "undefined" && init?.body instanceof FormData) {
+      const f = init.body.get("file");
+      if (f && typeof f !== "string" && "text" in f) csvText = await f.text();
+    } else {
+      csvText = String(body.csv_text ?? body.data ?? "");
+    }
+    if (!csvText.trim()) return json({ detail: "Empty CSV" }, 400);
+    const st = getState();
+    const normalizeDemoStatus = (raw: unknown): string => {
+      const text = String(raw ?? "").trim();
+      if (!text) return "Active";
+      const low = text.toLowerCase();
+      if (["active", "live", "approved", "enabled", "running"].includes(low)) return "Active";
+      if (
+        ["paused", "inactive", "stopped", "disabled", "suspended", "expired", "offline"].includes(
+          low,
+        )
+      ) {
+        return low === "paused" ? "Paused" : text.replace(/\b\w/g, (c) => c.toUpperCase());
+      }
+      if (
+        [
+          "limited",
+          "capped",
+          "cap reached",
+          "daily cap reached",
+          "throttle",
+          "throttled",
+          "restricted",
+          "pending",
+        ].includes(low)
+      ) {
+        return low === "limited" ? "Limited" : text.replace(/\b\w/g, (c) => c.toUpperCase());
+      }
+      return text;
+    };
+    const existingByExt = new Map<string, Offer>();
+    for (const o of Object.values(st.offers)) {
+      const extKey = String(o.offer_id_external ?? "")
+        .trim()
+        .toLowerCase();
+      if (extKey && !existingByExt.has(extKey)) existingByExt.set(extKey, o);
+    }
+    const colVal = (row: Record<string, string>, ...names: string[]): string => {
+      const m: Record<string, string> = {};
+      for (const [k, v] of Object.entries(row))
+        m[k.toLowerCase().replace(/[^a-z0-9]/g, "")] = v ?? "";
+      for (const n of names) {
+        const key = n.toLowerCase().replace(/[^a-z0-9]/g, "");
+        if (m[key]?.trim()) return m[key].trim();
+      }
+      return "";
+    };
+    let imported = 0;
+    let updated = 0;
+    let skipped = 0;
+    const statusChanges: string[] = [];
+    for (const row of parseCsv(csvText)) {
+      const ext = colVal(row, "Offer ID", "offer_id_external");
+      const name = colVal(row, "Product/Service Name", "Offer Name", "Name");
+      if (!name && !ext) continue;
+      const rawPayout = colVal(row, "Payout");
+      const payout = parseDemoPayout(rawPayout);
+      const status = normalizeDemoStatus(colVal(row, "Status"));
+      const dailyCap = Number(colVal(row, "Daily Cap") || 0) || 0;
+      const networkEpc = parseDemoPayout(colVal(row, "Network EPC"));
+      const convRate = parseDemoPayout(colVal(row, "Conversion rate %"));
+      const trackingUrl = colVal(row, "Affiliate Link", "Tracking URL");
+      const allowedLoc = colVal(row, "Allowed Locations") || "US";
+      if (ext) {
+        const prev = existingByExt.get(ext.toLowerCase());
+        if (prev) {
+          const prevStatus = normalizeDemoStatus(prev.status);
+          const changed =
+            prevStatus !== status ||
+            Number(prev.cpa_payout_usd ?? prev.payout ?? 0) !== payout ||
+            Number(prev.daily_cap ?? 0) !== dailyCap ||
+            Number(prev.network_epc ?? 0) !== networkEpc ||
+            Number(prev.conversion_rate_pct ?? prev.landing_conv_rate ?? 0) !== convRate ||
+            String(prev.tracking_url ?? prev.url ?? "") !== trackingUrl ||
+            String(prev.allowed_locations ?? "") !== allowedLoc;
+          if (changed) {
+            const nextOffer: Offer = {
+              ...prev,
+              name: name || prev.name,
+              url: trackingUrl,
+              tracking_url: trackingUrl,
+              payout,
+              cpa_payout_usd: payout,
+              network: colVal(row, "Network") || prev.network || "MaxBounty",
+              offer_type: (colVal(row, "Offer Type") || prev.offer_type || "CPL").toUpperCase(),
+              allowed_locations: allowedLoc,
+              daily_cap: dailyCap,
+              network_epc: networkEpc,
+              conversion_rate_pct: convRate,
+              status,
+              description: rawPayout ? `Payout: ${rawPayout}` : prev.description,
+              offer_id_external: ext,
+            };
+            st.offers[prev.id] = nextOffer;
+            existingByExt.set(ext.toLowerCase(), nextOffer);
+            updated += 1;
+            if (prevStatus !== status) {
+              statusChanges.push(`${nextOffer.name}: ${prevStatus} -> ${status}`);
+            }
+          } else {
+            skipped += 1;
+          }
+          continue;
+        }
+      }
+      const id = newId("off");
+      const created: Offer = {
+        id,
+        name: name || `Offer ${ext}`,
+        url: trackingUrl,
+        tracking_url: trackingUrl,
+        payout,
+        cpa_payout_usd: payout,
+        niche: name.toLowerCase().includes("bath")
+          ? "Bathroom Remodeling"
+          : name.toLowerCase().includes("window")
+            ? "Window Replacement"
+            : "Home Services & Repair",
+        network: colVal(row, "Network") || "MaxBounty",
+        offer_type: (colVal(row, "Offer Type") || "CPL").toUpperCase(),
+        allowed_locations: allowedLoc,
+        daily_cap: dailyCap,
+        network_epc: networkEpc,
+        conversion_rate_pct: convRate,
+        status,
+        description: rawPayout ? `Payout: ${rawPayout}` : "",
+        offer_id_external: ext,
+      };
+      st.offers[id] = created;
+      if (ext) existingByExt.set(ext.toLowerCase(), created);
+      imported += 1;
+    }
+    save();
+    return json({
+      imported,
+      updated,
+      skipped_duplicates: skipped,
+      status_changes: statusChanges,
+      offers: Object.values(st.offers),
+    });
+  }
+
+  if (method === "POST" && p === "/api/offers/seed-pds") {
+    const st = getState();
+    const seeds: Array<Omit<Offer, "id">> = [
+      {
+        offer_id_external: "mb_haven_bathroom",
+        name: "HavenRenovate Bathroom",
+        niche: "Bathroom Remodeling",
+        network: "MaxBounty",
+        offer_type: "CPL",
+        payout: 5,
+        cpa_payout_usd: 5,
+        url: "https://www.mb103.com/lnk.asp?o=havenrenovate-bathroom",
+        tracking_url: "https://www.mb103.com/lnk.asp?o=havenrenovate-bathroom",
+        allowed_locations: "US",
+        daily_cap: 100,
+        network_epc: 0.45,
+        conversion_rate_pct: 12,
+        landing_conv_rate: 12,
+        status: "Active",
+        description:
+          "Raw Payout: $5.00 per lead · HavenRenovate Bathroom Remodel homeowner quote CPL.",
+      },
+      {
+        offer_id_external: "mb_haven_window",
+        name: "HavenRenovate Window",
+        niche: "Window Replacement",
+        network: "MaxBounty",
+        offer_type: "CPL",
+        payout: 5,
+        cpa_payout_usd: 5,
+        url: "https://www.mb103.com/lnk.asp?o=havenrenovate-window",
+        tracking_url: "https://www.mb103.com/lnk.asp?o=havenrenovate-window",
+        allowed_locations: "US",
+        daily_cap: 100,
+        network_epc: 0.42,
+        conversion_rate_pct: 11.5,
+        landing_conv_rate: 11.5,
+        status: "Active",
+        description:
+          "Raw Payout: $5.00 per lead · HavenRenovate Window Replacement homeowner quote CPL.",
+      },
+      {
+        offer_id_external: "mb_homefix_expert",
+        name: "HomeFix.Expert",
+        niche: "Home Services & Repair",
+        network: "MaxBounty",
+        offer_type: "CPS",
+        payout: 27.75,
+        cpa_payout_usd: 27.75,
+        url: "https://www.mb103.com/lnk.asp?o=homefix-expert",
+        tracking_url: "https://www.mb103.com/lnk.asp?o=homefix-expert",
+        allowed_locations: "US",
+        daily_cap: 50,
+        network_epc: 0.88,
+        conversion_rate_pct: 4.5,
+        landing_conv_rate: 4.5,
+        status: "Active",
+        description:
+          "Raw Payout: $22.50 / $27.75 / $31.50 per conversion · HomeFix.Expert CPS offer.",
+      },
+    ];
+    const seen = new Set(
+      Object.values(st.offers).map((o) => String(o.offer_id_external ?? "").toLowerCase()),
+    );
+    let seeded = 0;
+    let skipped = 0;
+    for (const s of seeds) {
+      if (seen.has(String(s.offer_id_external).toLowerCase())) {
+        skipped += 1;
+        continue;
+      }
+      const id = newId("off");
+      st.offers[id] = { id, ...s };
+      seeded += 1;
+    }
+    save();
+    return json({ seeded, skipped_duplicates: skipped, offers: Object.values(st.offers) });
+  }
+
+  const offerMatch = /^\/api\/offers\/([^/]+)$/.exec(p);
+  if (method === "PATCH" && offerMatch) {
+    const state = getState();
+    const existing = state.offers[offerMatch[1]];
+    if (!existing) return notFound("Offer not found");
+    state.offers[offerMatch[1]] = {
+      ...existing,
+      ...(body.status !== undefined ? { status: String(body.status || "Active").trim() } : {}),
+      ...(body.daily_cap !== undefined ? { daily_cap: Number(body.daily_cap) || 0 } : {}),
+    };
+    save();
+    return json(state.offers[offerMatch[1]]);
+  }
+
+  if (method === "DELETE" && offerMatch) {
+    const state = getState();
+    if (!state.offers[offerMatch[1]]) return notFound("Offer not found");
+    delete state.offers[offerMatch[1]];
+    save();
+    return json({ deleted: true, id: offerMatch[1] });
   }
 
   /* ------------------------------- upload ------------------------------- */
@@ -407,6 +695,49 @@ export async function demoFetch(path: string, init?: RequestInit): Promise<Respo
     });
     save();
     return json({ id, status: "active" });
+  }
+
+  if (method === "POST" && p === "/api/senders/deduplicate") {
+    const state = getState();
+    const withIdx = state.senders.map((s, idx) => ({ s, idx }));
+    withIdx.sort((a, b) => {
+      const ta = String(a.s.created_at ?? "9999-12-31T23:59:59Z");
+      const tb = String(b.s.created_at ?? "9999-12-31T23:59:59Z");
+      if (ta !== tb) return ta.localeCompare(tb);
+      return a.idx - b.idx;
+    });
+    const seen = new Set<string>();
+    const kept: typeof state.senders = [];
+    const deletedIds: string[] = [];
+    for (const { s } of withIdx) {
+      const key = [
+        String(s.host ?? "")
+          .trim()
+          .toLowerCase(),
+        String(Number(s.port || 587)),
+        String(s.from_email ?? "")
+          .trim()
+          .toLowerCase(),
+        String(s.username ?? "")
+          .trim()
+          .toLowerCase(),
+      ].join("|");
+      if (!seen.has(key)) {
+        seen.add(key);
+        kept.push(s);
+      } else {
+        deletedIds.push(s.id);
+      }
+    }
+    state.senders = kept;
+    save();
+    return json({
+      ok: true,
+      removed: deletedIds.length,
+      kept: kept.length,
+      deleted_ids: deletedIds,
+      senders: kept,
+    });
   }
 
   const senderUpdate = /^\/api\/senders\/([^/]+)$/.exec(p);

@@ -26,7 +26,7 @@ import { SectionAudioExplainer } from "@/components/SectionAudioExplainer";
 import { Spinner } from "@/components/Spinner";
 import { WorkflowProgress } from "@/components/WorkflowProgress";
 import { useCampaign } from "@/context/CampaignContext";
-import { apiCall, downloadFile } from "@/lib/api";
+import { apiCall, downloadFile, getDataMode, type DataMode } from "@/lib/api";
 import { toast } from "sonner";
 import {
   errMsg,
@@ -83,8 +83,16 @@ const PAGE_SIZE = 25;
 
 function ResultsPage() {
   const { state, setState } = useCampaign();
+  const [dataMode, setDataMode] = useState<DataMode>(() => getDataMode());
   const [loading, setLoading] = useState(false);
   const [seedingDemo, setSeedingDemo] = useState(false);
+
+  useEffect(() => {
+    const sync = () => setDataMode(getDataMode());
+    sync();
+    window.addEventListener("ie-data-mode-change", sync);
+    return () => window.removeEventListener("ie-data-mode-change", sync);
+  }, []);
   const [inspectedRow, setInspectedRow] = useState<{
     row: EmailRow;
     subject: string;
@@ -456,10 +464,14 @@ function ResultsPage() {
   };
 
   const uniqueLeadsCount = useMemo(() => new Set(emails.map((e) => e.email)).size, [emails]);
-  const payout = state.offerPayout || 1250;
+  const payout = Math.max(0, Number(state.offerPayout) || 0);
+  const convRatePct = Math.max(0, Number(state.landingConvRate) || 0);
+  const offerTypeLabel = state.offerType || "CPA";
   const estConversions =
-    uniqueLeadsCount > 0 ? Math.max(1, Math.round(uniqueLeadsCount * 0.055)) : 0;
-  const projectedRevenue = estConversions * payout;
+    uniqueLeadsCount > 0 && convRatePct > 0
+      ? Math.round(uniqueLeadsCount * (convRatePct / 100))
+      : 0;
+  const projectedRevenue = Math.round(estConversions * payout * 100) / 100;
 
   return (
     <AppShell title="Step 4 — Review & Send Emails">
@@ -468,11 +480,13 @@ function ResultsPage() {
 
         <SectionAudioExplainer sectionId="results" />
 
-        {!state.jobId && (
+        {!state.jobId && dataMode === "demo" && (
           <div className="rounded-lg border border-[var(--color-cyan)]/40 bg-[var(--color-cyan)]/10 p-4 flex flex-wrap items-center justify-between gap-3">
             <div className="text-xs text-[var(--color-text-primary)]">
-              <span className="font-semibold text-[var(--color-cyan)]">Quick Start:</span> No emails
-              generated yet. Load sample emails in 1 click or{" "}
+              <span className="font-semibold text-[var(--color-cyan)]">
+                Practice Mode Quick Start:
+              </span>{" "}
+              No emails generated yet. Load sample emails in 1 click or{" "}
               <Link to="/pipeline" className="text-[var(--color-gold)] hover:underline">
                 write emails in Step 3
               </Link>
@@ -487,6 +501,22 @@ function ResultsPage() {
               <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
               {seedingDemo ? "Loading…" : "Load Sample Emails"}
             </button>
+          </div>
+        )}
+
+        {!state.jobId && dataMode === "live" && (
+          <div className="rounded-lg border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-xs text-[var(--color-text-secondary)]">
+              No live email batch generated yet. Complete Steps 1–3 to generate personalized CPA
+              emails before launching a wave.
+            </div>
+            <Link
+              to="/pipeline"
+              className="btn-outline inline-flex items-center gap-1.5 px-3 py-1.5 text-xs whitespace-nowrap shrink-0"
+            >
+              Go to Step 3 (Write Emails)
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </Link>
           </div>
         )}
 
@@ -514,23 +544,29 @@ function ResultsPage() {
           </div>
           <div className="rounded-lg border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] p-3.5">
             <div className="flex items-center justify-between text-[11px] font-sans text-[var(--color-text-secondary)]">
-              <span>Expected Sales</span>
+              <span>Expected Conversions ({offerTypeLabel})</span>
               <ShoppingCart
                 className="h-3.5 w-3.5 text-[var(--color-success)]"
                 aria-hidden="true"
               />
             </div>
             <div className="mt-1 font-display text-lg font-semibold text-[var(--color-text-primary)]">
-              {estConversions} deals
+              {estConversions} actions
             </div>
           </div>
           <div className="rounded-lg border border-[var(--color-gold)]/40 bg-[var(--color-gold)]/5 p-3.5">
             <div className="flex items-center justify-between text-[11px] font-sans text-[var(--color-gold)]">
-              <span>Est. Earnings (${payout.toLocaleString()}/sale)</span>
+              <span>
+                Est. Earnings (${payout.toFixed(2)}/{offerTypeLabel})
+              </span>
               <Coins className="h-3.5 w-3.5 text-[var(--color-gold)]" aria-hidden="true" />
             </div>
             <div className="mt-1 font-display text-lg font-semibold text-[var(--color-gold)]">
-              ${projectedRevenue.toLocaleString()}
+              $
+              {projectedRevenue.toLocaleString(undefined, {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+              })}
             </div>
           </div>
         </div>
@@ -547,44 +583,58 @@ function ResultsPage() {
                   />
                 </div>
                 <div className="relative">
-                  <Mail
-                    className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--color-text-secondary)]"
-                    aria-hidden="true"
-                  />
-                  <select
-                    value={targetValue}
-                    onChange={(e) => setTargetValue(e.target.value)}
-                    className="min-w-72 pl-8 pr-3 py-2 rounded-md bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-sm"
-                  >
-                    <option value="">
-                      {sendersLoading
-                        ? "Loading email accounts…"
-                        : senders.length || pools.length
-                          ? "Choose an email account or pool"
-                          : "No email accounts — add one in Email Senders"}
-                    </option>
-                    {pools.length > 0 && (
-                      <optgroup label="Inbox Rotation Pools">
-                        {pools.map((p) => {
-                          const stats = getPoolStats(p, senders);
-                          return (
-                            <option key={`pool:${p.id}`} value={`pool:${p.id}`}>
-                              {p.name} ({stats.members.length} inboxes · {stats.dailyCapacity}/day)
-                            </option>
-                          );
-                        })}
-                      </optgroup>
-                    )}
-                    {senders.length > 0 && (
-                      <optgroup label="Email Senders">
-                        {senders.map((s) => (
-                          <option key={s.id} value={s.id}>
-                            {s.label ?? s.from_email ?? s.id}
-                          </option>
-                        ))}
-                      </optgroup>
-                    )}
-                  </select>
+                  {sendersLoading ? (
+                    <div className="min-w-72 px-3 py-2 rounded-md bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-sm text-[var(--color-text-secondary)] inline-flex items-center gap-2">
+                      <Spinner />
+                      <span>Loading senders…</span>
+                    </div>
+                  ) : senders.length === 0 && pools.length === 0 ? (
+                    <div className="min-w-72 px-3 py-2 rounded-md bg-[var(--color-bg-elevated)] border border-[var(--color-gold)]/40 text-xs text-[var(--color-text-primary)] flex flex-wrap items-center gap-2">
+                      <span>No senders configured — add an SMTP account in Settings first.</span>
+                      <Link
+                        to="/settings"
+                        className="font-semibold text-[var(--color-gold)] hover:underline whitespace-nowrap"
+                      >
+                        Go to Settings →
+                      </Link>
+                    </div>
+                  ) : (
+                    <>
+                      <Mail
+                        className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--color-text-secondary)]"
+                        aria-hidden="true"
+                      />
+                      <select
+                        value={targetValue}
+                        onChange={(e) => setTargetValue(e.target.value)}
+                        className="min-w-72 pl-8 pr-3 py-2 rounded-md bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-sm"
+                      >
+                        <option value="">Choose an email account or pool</option>
+                        {pools.length > 0 && (
+                          <optgroup label="Inbox Rotation Pools">
+                            {pools.map((p) => {
+                              const stats = getPoolStats(p, senders);
+                              return (
+                                <option key={`pool:${p.id}`} value={`pool:${p.id}`}>
+                                  {p.name} ({stats.members.length} inboxes · {stats.dailyCapacity}
+                                  /day)
+                                </option>
+                              );
+                            })}
+                          </optgroup>
+                        )}
+                        {senders.length > 0 && (
+                          <optgroup label="Email Senders">
+                            {senders.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.label ?? s.from_email ?? s.id}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
+                    </>
+                  )}
                 </div>
               </label>
 
@@ -675,11 +725,17 @@ function ResultsPage() {
               <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--color-border-subtle)]/60 text-xs">
                 <div className="text-[var(--color-text-secondary)] tabular-nums">
                   Best Send Time:{" "}
-                  <span className="text-[var(--color-gold)]">
-                    {optimalWindow.windowStartTime}–{optimalWindow.windowEndTime}{" "}
-                    {optimalWindow.timezoneName}
-                  </span>{" "}
-                  ({optimalWindow.bestWeekday}s · +{optimalWindow.liftPct}% lift)
+                  {optimalWindow.hasSaved ? (
+                    <>
+                      <span className="text-[var(--color-gold)]">
+                        {optimalWindow.windowStartTime}–{optimalWindow.windowEndTime}{" "}
+                        {optimalWindow.timezoneName}
+                      </span>{" "}
+                      ({optimalWindow.bestWeekday}s · +{optimalWindow.liftPct}% lift)
+                    </>
+                  ) : (
+                    <span>Not calculated yet — send your first wave to learn open times</span>
+                  )}
                 </div>
                 <div className="flex items-center gap-1.5">
                   <div className="inline-flex rounded border border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] p-0.5 text-xs">
@@ -697,15 +753,18 @@ function ResultsPage() {
                     </button>
                     <button
                       type="button"
+                      disabled={!optimalWindow.hasSaved}
                       onClick={() => setTriggerMode("optimal")}
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
                         triggerMode === "optimal"
                           ? "bg-[var(--color-bg-surface)] text-[var(--color-gold)]"
                           : "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
                       }`}
                     >
                       <Clock className="h-3 w-3" aria-hidden="true" />
-                      Best Time ({optimalWindow.windowStartTime})
+                      {optimalWindow.hasSaved
+                        ? `Best Time (${optimalWindow.windowStartTime})`
+                        : "Best Time (No data yet)"}
                     </button>
                   </div>
                   <HelpTip
@@ -937,7 +996,7 @@ function ResultsPage() {
           </div>
         )}
 
-        <EmailAutomationPreview />
+        <EmailAutomationPreview emails={emails} selectedSender={selectedSender} />
 
         {inspectedRow && (
           <div

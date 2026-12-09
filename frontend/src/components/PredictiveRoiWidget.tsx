@@ -39,36 +39,29 @@ const CPA_PRESETS: CpaCampaignPreset[] = [
     id: "active",
     label: "Active Offer / Custom",
     niche: "Current Workspace",
-    payout: 1250,
+    payout: 0,
     baseClickToCpaPct: 5.5,
   },
   {
-    id: "home_remodel",
-    label: "Home Services · Bath Refresh",
-    niche: "Home Improvement",
-    payout: 1250,
-    baseClickToCpaPct: 5.8,
+    id: "haven_bath",
+    label: "HavenRenovate Bathroom (CPL)",
+    niche: "Bathroom Remodeling",
+    payout: 5,
+    baseClickToCpaPct: 12.0,
   },
   {
-    id: "b2b_saas",
-    label: "B2B SaaS · Qualified Demo",
-    niche: "Software & Ops",
-    payout: 450,
-    baseClickToCpaPct: 8.6,
+    id: "haven_window",
+    label: "HavenRenovate Window (CPL)",
+    niche: "Window Replacement",
+    payout: 5,
+    baseClickToCpaPct: 11.5,
   },
   {
-    id: "solar_high",
-    label: "Solar & Energy · Site Survey",
-    niche: "Clean Energy",
-    payout: 2400,
-    baseClickToCpaPct: 3.7,
-  },
-  {
-    id: "clinic_med",
-    label: "MedSpa / Clinic · Consult",
-    niche: "Healthcare",
-    payout: 850,
-    baseClickToCpaPct: 6.4,
+    id: "homefix_cps",
+    label: "HomeFix.Expert (CPS)",
+    niche: "Home Services & Repair",
+    payout: 27.75,
+    baseClickToCpaPct: 4.5,
   },
 ];
 
@@ -95,7 +88,9 @@ export function PredictiveRoiWidget({
 }: PredictiveRoiWidgetProps) {
   const { state } = useCampaign();
   const [presetId, setPresetId] = useState<string>("active");
-  const [customPayout, setCustomPayout] = useState<number>(state.offerPayout || 1250);
+  const [customPayout, setCustomPayout] = useState<number>(
+    state.offerPayout > 0 ? state.offerPayout : isDemo ? 5 : 0,
+  );
   const [leadVolume, setLeadVolume] = useState<number>(1000);
   const [scenario, setScenario] = useState<ForecastScenario>("baseline");
 
@@ -107,17 +102,25 @@ export function PredictiveRoiWidget({
   const handleSelectPreset = (nextId: string) => {
     setPresetId(nextId);
     if (nextId === "active") {
-      setCustomPayout(state.offerPayout || 1250);
+      setCustomPayout(state.offerPayout > 0 ? state.offerPayout : isDemo ? 5 : 0);
     } else {
       const found = CPA_PRESETS.find((p) => p.id === nextId);
       if (found) setCustomPayout(found.payout);
     }
   };
 
-  // Compute historical engagement rates from the 30-day dataset
+  // Compute historical engagement rates from the 30-day dataset (honest zero when live has no opens)
   const historicalRates = useMemo(() => {
     const totalOpens30 = dailyTrend30.reduce((sum, d) => sum + d.opens, 0);
     const totalClicks30 = dailyTrend30.reduce((sum, d) => sum + d.clicks, 0);
+    if (!isDemo && openRate === 0 && totalOpens30 === 0) {
+      return {
+        histOpenPct: 0,
+        histCtorPct: 0,
+        histOpen: 0,
+        histCtor: 0,
+      };
+    }
     const histCtor =
       totalOpens30 > 0 ? totalClicks30 / totalOpens30 : Math.max(0.18, clickRate / 100);
     const histOpen = Math.max(0.28, Math.min(0.68, openRate > 0 ? openRate / 100 : 0.42));
@@ -127,7 +130,7 @@ export function PredictiveRoiWidget({
       histOpen,
       histCtor,
     };
-  }, [dailyTrend30, openRate, clickRate]);
+  }, [dailyTrend30, openRate, clickRate, isDemo]);
 
   const forecast = useMemo(() => {
     const factor = SCENARIO_MULTIPLIER[scenario].factor;
@@ -235,7 +238,7 @@ export function PredictiveRoiWidget({
               {CPA_PRESETS.map((preset) => (
                 <option key={preset.id} value={preset.id}>
                   {preset.id === "active" && state.offerName
-                    ? `${state.offerName} ($${(state.offerPayout || 1250).toLocaleString()})`
+                    ? `${state.offerName} ($${(state.offerPayout || 0).toLocaleString()})`
                     : `${preset.label} ($${preset.payout.toLocaleString()})`}
                 </option>
               ))}
@@ -245,10 +248,10 @@ export function PredictiveRoiWidget({
 
         <label className="space-y-1.5 text-xs">
           <span className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wider text-[var(--color-text-secondary)]">
-            <span>Payout Per Sale ($)</span>
+            <span>Payout Per Action ($)</span>
             <HelpTip
-              label="Payout per sale"
-              text="How much money you earn each time one person buys or signs up."
+              label="Payout per action"
+              text="Commission earned per qualified lead (CPL/SOI) or conversion (CPS/CPA)."
             />
           </span>
           <div className="relative">
@@ -258,10 +261,10 @@ export function PredictiveRoiWidget({
             />
             <input
               type="number"
-              min={50}
-              step={50}
+              min={0}
+              step={0.5}
               value={customPayout}
-              onChange={(e) => setCustomPayout(Math.max(50, Number(e.target.value) || 0))}
+              onChange={(e) => setCustomPayout(Math.max(0, Number(e.target.value) || 0))}
               className="w-full h-9 rounded border border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] pl-8 pr-3 font-mono text-xs text-[var(--color-text-primary)]"
             />
           </div>

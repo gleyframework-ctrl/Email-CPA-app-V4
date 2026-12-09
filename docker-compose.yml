@@ -1,4 +1,3 @@
-version: '3.8'
 services:
   api:
     build: ./backend
@@ -7,4 +6,4 @@ services:
     network_mode: "host"
     env_file: .env
     volumes:
-      - ./uploads:/tmp
+      - ./uploads:/tmp/ie_uploads

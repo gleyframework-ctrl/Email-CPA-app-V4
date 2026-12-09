@@ -1,8 +1,9 @@
 import { Link } from "@tanstack/react-router";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, ArrowUpRight, Flame, RefreshCw, Sparkles, Target, Users } from "lucide-react";
 import { toast } from "sonner";
 import { HelpTip } from "@/components/HelpTip";
+import { getDataMode, type DataMode } from "@/lib/api";
 import {
   saveSmartSegmentConfig,
   simulateHighIntentActivityBurst,
@@ -23,7 +24,15 @@ export function SmartSegmentSyncPanel({
   isLiveCampaign,
 }: SmartSegmentSyncPanelProps) {
   const { priorityContacts, standardContacts, config, events } = useSmartSegments();
+  const [dataMode, setDataMode] = useState<DataMode>(() => getDataMode());
   const lastSyncSignature = useRef<string>("");
+
+  useEffect(() => {
+    const syncMode = () => setDataMode(getDataMode());
+    syncMode();
+    window.addEventListener("ie-data-mode-change", syncMode);
+    return () => window.removeEventListener("ie-data-mode-change", syncMode);
+  }, []);
 
   const campaignLabel = useMemo(() => {
     const trimmed = campaignId.trim();
@@ -34,7 +43,8 @@ export function SmartSegmentSyncPanel({
   // Automatically sync target email lists when real-time lead activity updates
   useEffect(() => {
     if (!config.autoSyncEnabled || leads.length === 0) return;
-    const sig = `${campaignLabel}:${config.minEngagementScore}:${config.minOpens}:${config.minClicks}:${config.autoPromoteReplies}:${leads.map((l) => `${l.email}:${l.opens}:${l.clicks}:${l.replies}`).join("|")}`;
+    if (!isLiveCampaign && dataMode !== "demo") return;
+    const sig = `${dataMode}:${campaignLabel}:${config.minEngagementScore}:${config.minOpens}:${config.minClicks}:${config.autoPromoteReplies}:${leads.map((l) => `${l.email}:${l.opens}:${l.clicks}:${l.replies}`).join("|")}`;
     if (lastSyncSignature.current === sig) return;
     lastSyncSignature.current = sig;
 
@@ -46,7 +56,7 @@ export function SmartSegmentSyncPanel({
         `Smart Segment Sync moved ${result.newlyPromoted.length} engaged lead${result.newlyPromoted.length === 1 ? "" : "s"} to Priority.`,
       );
     }
-  }, [leads, config, campaignLabel, isLiveCampaign]);
+  }, [leads, config, campaignLabel, isLiveCampaign, dataMode]);
 
   const handleManualSync = () => {
     const result = syncSmartSegmentsFromActivity(leads, config, {
@@ -63,6 +73,7 @@ export function SmartSegmentSyncPanel({
   };
 
   const handleSimulateSpike = () => {
+    if (dataMode !== "demo") return;
     const result = simulateHighIntentActivityBurst(config);
     if (result.newlyPromoted.length > 0) {
       const promoted = result.newlyPromoted[0];
@@ -148,13 +159,15 @@ export function SmartSegmentSyncPanel({
             <RefreshCw className="h-3 w-3" aria-hidden="true" /> Sort Now
           </button>
 
-          <button
-            type="button"
-            onClick={handleSimulateSpike}
-            className="rounded border border-[var(--color-gold)]/55 px-3 py-1.5 text-[var(--color-gold)] hover:bg-[var(--color-gold)]/10 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Sparkles className="h-3 w-3" aria-hidden="true" /> Test Spike
-          </button>
+          {dataMode === "demo" && (
+            <button
+              type="button"
+              onClick={handleSimulateSpike}
+              className="rounded border border-[var(--color-gold)]/55 px-3 py-1.5 text-[var(--color-gold)] hover:bg-[var(--color-gold)]/10 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Sparkles className="h-3 w-3" aria-hidden="true" /> Test Spike
+            </button>
+          )}
 
           <Link
             to="/segments"

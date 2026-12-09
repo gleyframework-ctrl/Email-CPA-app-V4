@@ -10,6 +10,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { getDataMode } from "@/lib/api";
 import {
   aggregateExperimentPerformance,
   buildSampleExperimentPortfolio,
@@ -22,6 +23,7 @@ interface ExperimentsDashboardPanelProps {
   subjectBHint?: string;
   selectedHeatmapId?: string | null;
   onSelectExperiment?: (id: string) => void;
+  isPracticeMode?: boolean;
 }
 
 export function ExperimentsDashboardPanel({
@@ -30,6 +32,7 @@ export function ExperimentsDashboardPanel({
   subjectBHint,
   selectedHeatmapId,
   onSelectExperiment,
+  isPracticeMode = getDataMode() === "demo",
 }: ExperimentsDashboardPanelProps) {
   const [scopeFilter, setScopeFilter] = useState<"all" | "active" | "winners">("all");
   const [forceSample, setForceSample] = useState(false);
@@ -39,7 +42,7 @@ export function ExperimentsDashboardPanel({
     [experiments],
   );
 
-  const usingSample = forceSample || liveTrackedCount === 0;
+  const usingSample = isPracticeMode && (forceSample || liveTrackedCount === 0);
 
   const sourceExperiments = useMemo(() => {
     const base = usingSample
@@ -66,6 +69,23 @@ export function ExperimentsDashboardPanel({
 
   const maxOpenScale = Math.max(20, Math.ceil(Math.max(agg.openRateA, agg.openRateB) * 1.15));
   const maxCtrScale = Math.max(10, Math.ceil(Math.max(agg.ctrA, agg.ctrB) * 1.2));
+
+  if (!isPracticeMode && (experiments.length === 0 || liveTrackedCount === 0)) {
+    return (
+      <section className="rounded-lg border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] p-5 space-y-3">
+        <div className="flex items-center gap-2 border-b border-[var(--color-border-subtle)] pb-3">
+          <BarChart3 className="h-4 w-4 text-[var(--color-cyan)] shrink-0" aria-hidden="true" />
+          <h2 className="font-display text-base font-semibold text-[var(--color-text-primary)]">
+            Subject Line A/B Results
+          </h2>
+        </div>
+        <div className="py-8 text-center text-sm text-[var(--color-text-secondary)]">
+          No subject line experiments yet. Create one above or define two subject lines during Step
+          1 (Offer).
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section className="rounded-lg border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] p-5 space-y-5">
@@ -110,7 +130,7 @@ export function ExperimentsDashboardPanel({
             ))}
           </div>
 
-          {liveTrackedCount > 0 && (
+          {isPracticeMode && liveTrackedCount > 0 && (
             <button
               type="button"
               onClick={() => setForceSample((v) => !v)}

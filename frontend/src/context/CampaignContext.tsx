@@ -11,6 +11,13 @@ export interface CampaignState {
   offerName: string;
   offerPayout: number;
   offerNiche: string;
+  offerType: string;
+  offerNetwork: string;
+  offerStatus: string;
+  allowedLocations: string;
+  dailyCap: number;
+  networkEpc: number;
+  trackingUrl: string;
   landingFunnelUrl: string;
   landingConvRate: number;
   upsellPayout: number;
@@ -36,11 +43,18 @@ export interface CampaignState {
 const defaultState: CampaignState = {
   offerId: null,
   offerName: "",
-  offerPayout: 1250,
+  offerPayout: 0,
   offerNiche: "",
+  offerType: "CPL",
+  offerNetwork: "MaxBounty",
+  offerStatus: "Active",
+  allowedLocations: "US",
+  dailyCap: 0,
+  networkEpc: 0,
+  trackingUrl: "",
   landingFunnelUrl: "",
-  landingConvRate: 18.5,
-  upsellPayout: 350,
+  landingConvRate: 0,
+  upsellPayout: 0,
   leadMagnet: "",
   activeExperimentId: null,
   subjectA: "",

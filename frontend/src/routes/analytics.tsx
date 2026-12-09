@@ -54,6 +54,7 @@ import { PredictiveEngagementPanel } from "@/components/PredictiveEngagementPane
 import { PredictiveRoiWidget } from "@/components/PredictiveRoiWidget";
 import { ResourceMonitorWidget } from "@/components/ResourceMonitorWidget";
 import { SectionAudioExplainer } from "@/components/SectionAudioExplainer";
+import { SendTimeOptimizerWidget } from "@/components/SendTimeOptimizerWidget";
 import { SmartSegmentSyncPanel } from "@/components/SmartSegmentSyncPanel";
 import { Spinner } from "@/components/Spinner";
 import { SystemActivityLogPanel } from "@/components/SystemActivityLogPanel";
@@ -61,7 +62,7 @@ import { WorkflowProgress } from "@/components/WorkflowProgress";
 import { useCampaign } from "@/context/CampaignContext";
 import { type AnalyticsExportPayload, type ExportFormat } from "@/lib/analyticsExport";
 import { detectPerformanceAnomalies, loadAnomalyConfig } from "@/lib/anomalyDetection";
-import { apiCall } from "@/lib/api";
+import { apiCall, getDataMode, type DataMode } from "@/lib/api";
 import { analyzeOptimalSendTime, buildBaselineHistoricalEvents } from "@/lib/optimalSendTime";
 import { errMsg, listSenders, type Sender } from "@/lib/senders";
 import { Button } from "@/components/ui/button";
@@ -136,6 +137,51 @@ interface MaturityResponse {
   recommendation: string;
   source?: string;
 }
+
+const EMPTY_MATURITY: MaturityResponse = {
+  campaign_id: "",
+  total_sent: 0,
+  total_opened: 0,
+  total_clicked: 0,
+  overall_open_rate_pct: 0,
+  overall_click_rate_pct: 0,
+  cohorts: [
+    {
+      window: "2h",
+      hours: 2,
+      eligible: 0,
+      opens: 0,
+      clicks: 0,
+      open_rate_pct: 0,
+      click_rate_pct: 0,
+      ctor_pct: 0,
+    },
+    {
+      window: "6h",
+      hours: 6,
+      eligible: 0,
+      opens: 0,
+      clicks: 0,
+      open_rate_pct: 0,
+      click_rate_pct: 0,
+      ctor_pct: 0,
+    },
+    {
+      window: "12h",
+      hours: 12,
+      eligible: 0,
+      opens: 0,
+      clicks: 0,
+      open_rate_pct: 0,
+      click_rate_pct: 0,
+      ctor_pct: 0,
+    },
+  ],
+  peak_window: "—",
+  recommendation:
+    "Send your first wave to capture real 2h, 6h, and 12h engagement maturity benchmarks.",
+  source: "live",
+};
 
 const DEFAULT_MATURITY: MaturityResponse = {
   campaign_id: "",
@@ -398,11 +444,14 @@ function ProgressRing({ progress }: { progress: number }) {
 }
 
 function AnalyticsPage() {
-  const { state } = useCampaign();
+  const { state, setState } = useCampaign();
+  const [dataMode, setDataMode] = useState<DataMode>(() => getDataMode());
+  const isDemo = dataMode === "demo";
   const [campaignId, setCampaignId] = useState(state.jobId || "");
-  const [events, setEvents] = useState<TrackingEvent[]>(MOCK_EVENTS);
+  const [events, setEvents] = useState<TrackingEvent[]>(() =>
+    getDataMode() === "demo" ? MOCK_EVENTS : [],
+  );
   const [loading, setLoading] = useState(false);
-  const [isDemo, setIsDemo] = useState(true);
   const [senders, setSenders] = useState<Sender[]>([]);
   const [senderId, setSenderId] = useState("");
   const [scanning, setScanning] = useState<"bounces" | "replies" | null>(null);
@@ -416,48 +465,94 @@ function AnalyticsPage() {
     "overview" | "intelligence" | "revenue" | "funnel" | "system"
   >("overview");
 
-  const [maturity, setMaturity] = useState<MaturityResponse>(DEFAULT_MATURITY);
+  const [maturity, setMaturity] = useState<MaturityResponse>(() =>
+    getDataMode() === "demo" ? DEFAULT_MATURITY : EMPTY_MATURITY,
+  );
   const [maturityLoading, setMaturityLoading] = useState(false);
   const campaignIdRef = useRef(campaignId);
   campaignIdRef.current = campaignId;
 
-  const loadMaturity = useCallback(async (cid: string) => {
+  const loadMaturity = useCallback(async (cid: string, modeOverride?: DataMode) => {
+    const mode = modeOverride ?? getDataMode();
+    if (mode === "demo") {
+      setMaturity(DEFAULT_MATURITY);
+      return;
+    }
     setMaturityLoading(true);
     try {
       const qs = cid.trim() ? `?campaign_id=${encodeURIComponent(cid.trim())}` : "";
       const res = await apiCall<MaturityResponse>("GET", `/api/analytics/maturity${qs}`);
-      if (res && Array.isArray(res.cohorts) && res.cohorts.length > 0) {
-        if (res.total_sent > 0) {
-          setMaturity(res);
-        } else {
-          setMaturity({
-            ...DEFAULT_MATURITY,
-            campaign_id: cid.trim(),
-            source: "baseline",
-            recommendation: res.recommendation || DEFAULT_MATURITY.recommendation,
-          });
-        }
+      if (res && Array.isArray(res.cohorts) && res.cohorts.length > 0 && res.total_sent > 0) {
+        setMaturity(res);
+      } else {
+        setMaturity({
+          ...EMPTY_MATURITY,
+          campaign_id: cid.trim(),
+          recommendation: res?.recommendation || EMPTY_MATURITY.recommendation,
+        });
       }
     } catch {
-      setMaturity((prev) => prev || DEFAULT_MATURITY);
+      setMaturity(EMPTY_MATURITY);
     } finally {
       setMaturityLoading(false);
     }
   }, []);
 
+  const fetchLiveTracking = useCallback(
+    async (cid: string, notifyOnEmpty = false) => {
+      const mode = getDataMode();
+      if (mode === "demo") {
+        setEvents(MOCK_EVENTS);
+        setMaturity(DEFAULT_MATURITY);
+        return;
+      }
+      setLoading(true);
+      try {
+        void loadMaturity(cid, "live");
+        const target = cid.trim() || "all";
+        const result = await apiCall<unknown>("GET", `/api/tracking/${encodeURIComponent(target)}`);
+        const liveEvents = normaliseEvents(result).sort((a, b) => b.time.localeCompare(a.time));
+        setEvents(liveEvents);
+        if (liveEvents.length === 0 && notifyOnEmpty) {
+          toast.info("No live tracking events found yet — metrics are at 0.");
+        }
+      } catch (error) {
+        setEvents([]);
+        if (notifyOnEmpty) {
+          toast.error(errMsg(error));
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [loadMaturity],
+  );
+
   useEffect(() => {
-    listSenders()
-      .then(setSenders)
-      .catch((error) => toast.error(errMsg(error)));
-    void loadMaturity(campaignIdRef.current);
-    const onReload = () => void loadMaturity(campaignIdRef.current);
-    window.addEventListener("ie-data-mode-change", onReload);
-    window.addEventListener("ie-api-base-change", onReload);
-    return () => {
-      window.removeEventListener("ie-data-mode-change", onReload);
-      window.removeEventListener("ie-api-base-change", onReload);
+    const syncAndLoad = () => {
+      const nextMode = getDataMode();
+      setDataMode(nextMode);
+      if (nextMode === "demo") {
+        setEvents(MOCK_EVENTS);
+        setMaturity(DEFAULT_MATURITY);
+      } else {
+        setEvents([]);
+        setMaturity(EMPTY_MATURITY);
+        void fetchLiveTracking(campaignIdRef.current, false);
+      }
+      listSenders()
+        .then(setSenders)
+        .catch(() => setSenders([]));
     };
-  }, [loadMaturity]);
+
+    syncAndLoad();
+    window.addEventListener("ie-data-mode-change", syncAndLoad);
+    window.addEventListener("ie-api-base-change", syncAndLoad);
+    return () => {
+      window.removeEventListener("ie-data-mode-change", syncAndLoad);
+      window.removeEventListener("ie-api-base-change", syncAndLoad);
+    };
+  }, [fetchLiveTracking]);
 
   useEffect(() => {
     if (!scanning) return;
@@ -468,30 +563,12 @@ function AnalyticsPage() {
   }, [scanning]);
 
   const load = async () => {
-    if (!campaignId.trim()) return;
-    setLoading(true);
-    try {
-      void loadMaturity(campaignId);
-      const result = await apiCall<unknown>(
-        "GET",
-        `/api/tracking/${encodeURIComponent(campaignId.trim())}`,
-      );
-      const liveEvents = normaliseEvents(result);
-      if (liveEvents.length === 0) {
-        setEvents(MOCK_EVENTS);
-        setIsDemo(true);
-        toast.info("No live events yet. Showing representative campaign activity.");
-      } else {
-        setEvents(liveEvents.sort((a, b) => b.time.localeCompare(a.time)));
-        setIsDemo(false);
-      }
-    } catch (error) {
+    if (getDataMode() === "demo") {
       setEvents(MOCK_EVENTS);
-      setIsDemo(true);
-      toast.error(`${errMsg(error)} — showing representative activity.`);
-    } finally {
-      setLoading(false);
+      toast.info("Practice Mode active — showing sample campaign events.");
+      return;
     }
+    await fetchLiveTracking(campaignId, true);
   };
 
   const leads = useMemo(() => {
@@ -516,8 +593,9 @@ function AnalyticsPage() {
   const opens = events.filter((event) => event.type === "open").length;
   const clicks = events.filter((event) => event.type === "click").length;
   const replies = events.filter((event) => event.type === "reply").length;
-  const sent = Math.max(64, leads.length * 4, opens + clicks + replies);
-  const delivered = Math.max(opens + clicks + replies, Math.round(sent * 0.94));
+  const liveTrackedSent = Math.max(maturity.total_sent || 0, leads.length);
+  const sent = isDemo ? Math.max(64, leads.length * 4, opens + clicks + replies) : liveTrackedSent;
+  const delivered = isDemo ? Math.max(opens + clicks + replies, Math.round(sent * 0.94)) : sent;
   const uniqueOpened = leads.filter((lead) => lead.opens > 0).length;
   const uniqueClicked = leads.filter((lead) => lead.clicks > 0).length;
   const uniqueReplied = leads.filter((lead) => lead.replies > 0).length;
@@ -527,38 +605,53 @@ function AnalyticsPage() {
   const clickRate = uniqueOpened > 0 ? (uniqueClicked / uniqueOpened) * 100 : 0;
   const replyRate = sent > 0 ? (uniqueReplied / sent) * 100 : 0;
 
-  const cpaPayout = state.offerPayout || 1250;
-  const estimatedConversions = Math.max(1, Math.round(uniqueReplied * 0.45));
-  const projectedCpaRevenue = estimatedConversions * cpaPayout;
-  const estimatedSendCost = Math.max(18, Math.round(sent * 0.35));
+  const cpaPayout = Math.max(0, Number(state.offerPayout) || 0);
+  const estimatedConversions = isDemo
+    ? Math.max(1, Math.round(uniqueReplied * 0.45))
+    : uniqueReplied > 0
+      ? Math.round(uniqueReplied * 0.45)
+      : 0;
+  const projectedCpaRevenue = Math.round(estimatedConversions * cpaPayout * 100) / 100;
+  const estimatedSendCost = isDemo
+    ? Math.max(18, Math.round(sent * 0.35))
+    : sent > 0
+      ? Math.max(1, Math.round(sent * 0.35))
+      : 0;
   const estimatedRoiPct =
-    estimatedSendCost > 0
+    estimatedSendCost > 0 && sent > 0
       ? Math.round(((projectedCpaRevenue - estimatedSendCost) / estimatedSendCost) * 100)
       : 0;
-  const activePipelineValue = Math.round(uniqueClicked * cpaPayout * 0.25);
+  const activePipelineValue = Math.round(uniqueClicked * cpaPayout * 0.25 * 100) / 100;
   const conversionRate = uniqueClicked > 0 ? (estimatedConversions / uniqueClicked) * 100 : 0;
 
   const recommendation =
-    uniqueReplied > 5
+    !isDemo && sent === 0 && events.length === 0
       ? {
-          icon: Flame,
-          title: "Hot Campaign",
-          text: "You have active conversations. Action: Go to your inbox and close these deals!",
-          tone: "border-[var(--color-success)]/35 bg-[var(--color-success)]/10 text-[var(--color-success)]",
+          icon: Clock,
+          title: "Awaiting First Campaign Wave",
+          text: "No live opens, clicks, or replies logged yet. Send your first wave in Step 4 to start tracking real engagement.",
+          tone: "border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)]",
         }
-      : clickRate >= 20 && uniqueReplied === 0
+      : uniqueReplied > 5
         ? {
-            icon: Target,
-            title: "High Interest, No Replies",
-            text: "Leads are clicking but not convinced. Action: Send a ‘Case Study’ email on Day 5.",
-            tone: "border-[var(--color-cyan)]/35 bg-[var(--color-cyan)]/10 text-[var(--color-cyan)]",
+            icon: Flame,
+            title: "Hot Campaign",
+            text: "You have active conversations. Action: Go to your inbox and follow up on interested leads!",
+            tone: "border-[var(--color-success)]/35 bg-[var(--color-success)]/10 text-[var(--color-success)]",
           }
-        : {
-            icon: Lightbulb,
-            title: "Low Open Rate",
-            text: "Your subject lines might be going to spam or feel too familiar. Action: Test a new ‘Curiosity’ angle on Day 3.",
-            tone: "border-[var(--color-gold)]/35 bg-[var(--color-gold)]/10 text-[var(--color-gold)]",
-          };
+        : uniqueOpened > 0 && clickRate >= 20 && uniqueReplied === 0
+          ? {
+              icon: Target,
+              title: "High Interest, No Replies",
+              text: "Leads are clicking but not replying yet. Action: Test a proof or urgency angle on Day 5.",
+              tone: "border-[var(--color-cyan)]/35 bg-[var(--color-cyan)]/10 text-[var(--color-cyan)]",
+            }
+          : {
+              icon: Lightbulb,
+              title: "Low Open Rate",
+              text: "Your subject lines might be landing in promotions or feel too generic. Action: Test a new curiosity angle on Day 3.",
+              tone: "border-[var(--color-gold)]/35 bg-[var(--color-gold)]/10 text-[var(--color-gold)]",
+            };
 
   const trend = useMemo(() => {
     const slots = [0, 1, 2, 3, 4, 5, 6, 7].map((index) => ({
@@ -583,11 +676,13 @@ function AnalyticsPage() {
   const ctor30 = total30Opens > 0 ? Math.round((total30Clicks / total30Opens) * 100) : 0;
   const peakDay = useMemo(
     () =>
-      dailyTrend30.reduce(
-        (best, cur) => (cur.opens + cur.clicks > best.opens + best.clicks ? cur : best),
-        dailyTrend30[0] ?? { label: "—", opens: 0, clicks: 0 },
-      ),
-    [dailyTrend30],
+      total30Opens === 0 && total30Clicks === 0
+        ? { label: "—", opens: 0, clicks: 0 }
+        : dailyTrend30.reduce(
+            (best, cur) => (cur.opens + cur.clicks > best.opens + best.clicks ? cur : best),
+            dailyTrend30[0] ?? { label: "—", opens: 0, clicks: 0 },
+          ),
+    [dailyTrend30, total30Opens, total30Clicks],
   );
 
   const exportPayload: Omit<AnalyticsExportPayload, "reportTitle" | "stakeholderNotes"> = useMemo(
@@ -596,9 +691,9 @@ function AnalyticsPage() {
       campaignLabel: campaignId.trim()
         ? `Campaign ${campaignId.trim()}`
         : isDemo
-          ? "Representative Baseline"
+          ? "Practice Mode Baseline"
           : "Live Campaign",
-      dataSource: isDemo ? "Representative Baseline" : "Live Campaign",
+      dataSource: isDemo ? "Practice Mode Baseline" : "Live Campaign",
       generatedAt: new Date().toISOString(),
       recommendation: {
         title: recommendation.title,
@@ -622,10 +717,10 @@ function AnalyticsPage() {
       peakDay,
       dailyTrend30,
       anomalySummary: detectPerformanceAnomalies(dailyTrend30, loadAnomalyConfig()),
-      optimalSendWindow: analyzeOptimalSendTime(
-        !isDemo && events.length > 0 ? events : buildBaselineHistoricalEvents(),
-        { goal: "balanced", timezone: "local" },
-      ),
+      optimalSendWindow: analyzeOptimalSendTime(isDemo ? buildBaselineHistoricalEvents() : events, {
+        goal: "balanced",
+        timezone: "local",
+      }),
       leads: leads.map((lead) => ({
         email: lead.email,
         opens: lead.opens,
@@ -633,7 +728,7 @@ function AnalyticsPage() {
         replies: lead.replies,
         latest: lead.latest,
         isHot: lead.opens > 2 || lead.clicks > 1,
-        isAutoPaused: MOCK_SUPPRESSED.has(lead.email) || lead.replies > 0,
+        isAutoPaused: (isDemo && MOCK_SUPPRESSED.has(lead.email)) || lead.replies > 0,
       })),
     }),
     [
@@ -808,10 +903,18 @@ function AnalyticsPage() {
                     <Coins className="h-3.5 w-3.5 text-[var(--color-gold)]" aria-hidden="true" />
                   </div>
                   <div className="mt-1 font-display text-2xl font-semibold text-[var(--color-gold)] tabular-nums">
-                    ${projectedCpaRevenue.toLocaleString()}
+                    $
+                    {projectedCpaRevenue.toLocaleString(undefined, {
+                      minimumFractionDigits: projectedCpaRevenue % 1 !== 0 ? 2 : 0,
+                      maximumFractionDigits: 2,
+                    })}
                   </div>
                   <div className="mt-1 text-[11px] text-[var(--color-text-secondary)]">
-                    {estimatedConversions} likely sales × ${cpaPayout.toLocaleString()}
+                    {estimatedConversions} est. actions × $
+                    {cpaPayout.toLocaleString(undefined, {
+                      minimumFractionDigits: cpaPayout % 1 !== 0 ? 2 : 0,
+                      maximumFractionDigits: 2,
+                    })}
                   </div>
                 </div>
                 <div className="rounded-lg border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] p-4">
@@ -820,7 +923,11 @@ function AnalyticsPage() {
                     <Flame className="h-3.5 w-3.5 text-[var(--color-cyan)]" aria-hidden="true" />
                   </div>
                   <div className="mt-1 font-display text-2xl font-semibold text-[var(--color-cyan)] tabular-nums">
-                    ${activePipelineValue.toLocaleString()}
+                    $
+                    {activePipelineValue.toLocaleString(undefined, {
+                      minimumFractionDigits: activePipelineValue % 1 !== 0 ? 2 : 0,
+                      maximumFractionDigits: 2,
+                    })}
                   </div>
                   <div className="mt-1 text-[11px] text-[var(--color-text-secondary)]">
                     From {uniqueClicked} people who clicked
@@ -835,7 +942,9 @@ function AnalyticsPage() {
                     />
                   </div>
                   <div className="mt-1 font-display text-2xl font-semibold text-[var(--color-success)] tabular-nums">
-                    +{estimatedRoiPct.toLocaleString()}%
+                    {sent > 0 && estimatedSendCost > 0
+                      ? `${estimatedRoiPct >= 0 ? "+" : ""}${estimatedRoiPct.toLocaleString()}%`
+                      : "—"}
                   </div>
                   <div className="mt-1 text-[11px] text-[var(--color-text-secondary)]">
                     Est. cost ${estimatedSendCost.toLocaleString()}
@@ -1050,6 +1159,24 @@ function AnalyticsPage() {
                   {maturity.recommendation}
                 </div>
               </motion.section>
+
+              <SendTimeOptimizerWidget
+                niche={state.offerNiche}
+                isDemo={isDemo}
+                liveEvents={events}
+                maturity={maturity}
+                appliedDay={state.recommendedLaunchDay}
+                appliedHour={state.recommendedLaunchHour}
+                appliedTimezone={state.recommendedLaunchTimezone}
+                onApplySchedule={({ day, hour, timezoneName }) =>
+                  setState((s) => ({
+                    ...s,
+                    recommendedLaunchDay: day,
+                    recommendedLaunchHour: hour,
+                    recommendedLaunchTimezone: timezoneName,
+                  }))
+                }
+              />
             </>
           )}
 
@@ -1086,8 +1213,10 @@ function AnalyticsPage() {
                     </div>
                     <p className="mt-1 text-xs text-[var(--color-text-secondary)]">
                       {state.offerName
-                        ? `Current offer: ${state.offerName} ($${cpaPayout.toLocaleString()}/sale)`
-                        : `Based on $${cpaPayout.toLocaleString()} per sale`}
+                        ? `Current offer: ${state.offerName} ($${cpaPayout.toLocaleString()} / ${state.offerType || "action"})`
+                        : cpaPayout > 0
+                          ? `Based on $${cpaPayout.toLocaleString()} per ${state.offerType || "action"}`
+                          : "Select an offer in Step 1 to calculate live CPA projections"}
                     </p>
                   </div>
                   <Link
@@ -1124,6 +1253,23 @@ function AnalyticsPage() {
                 leads={leads}
                 campaignId={campaignId}
                 isLiveCampaign={!isDemo}
+              />
+              <SendTimeOptimizerWidget
+                niche={state.offerNiche}
+                isDemo={isDemo}
+                liveEvents={events}
+                maturity={maturity}
+                appliedDay={state.recommendedLaunchDay}
+                appliedHour={state.recommendedLaunchHour}
+                appliedTimezone={state.recommendedLaunchTimezone}
+                onApplySchedule={({ day, hour, timezoneName }) =>
+                  setState((s) => ({
+                    ...s,
+                    recommendedLaunchDay: day,
+                    recommendedLaunchHour: hour,
+                    recommendedLaunchTimezone: timezoneName,
+                  }))
+                }
               />
               <OptimalSendTimePanel events={events} isLiveCampaign={!isDemo} />
               <AgentSchedulerPanel campaignId={campaignId} />
@@ -1391,14 +1537,15 @@ function AnalyticsPage() {
                 </div>
                 <div className="max-h-[670px] space-y-2 overflow-y-auto p-3 sm:p-4">
                   {leads.length === 0 ? (
-                    <div className="py-20 text-center">
+                    <div className="py-20 text-center text-sm text-[var(--color-text-secondary)]">
                       <Inbox className="mx-auto mb-4 h-10 w-10 text-[var(--color-text-secondary)]" />
-                      <p>No tracking events found for this campaign yet.</p>
+                      <p>No interactions yet — send your first wave</p>
                     </div>
                   ) : (
                     leads.map((lead, index) => {
                       const isHot = lead.opens > 2 || lead.clicks > 1;
-                      const isPaused = MOCK_SUPPRESSED.has(lead.email) || lead.replies > 0;
+                      const isPaused =
+                        (isDemo && MOCK_SUPPRESSED.has(lead.email)) || lead.replies > 0;
                       return (
                         <motion.article
                           key={lead.email}
@@ -1552,34 +1699,45 @@ function AnalyticsPage() {
                     </div>
                     <TrendingUp className="h-4 w-4 text-[var(--color-purple)]" />
                   </div>
-                  <div className="mt-4 h-32" aria-label="Campaign activity sparkline">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <AreaChart data={trend} margin={{ top: 8, right: 0, left: 0, bottom: 0 }}>
-                        <defs>
-                          <linearGradient id="activityFill" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="0%" stopColor="var(--color-purple)" stopOpacity={0.35} />
-                            <stop offset="100%" stopColor="var(--color-purple)" stopOpacity={0} />
-                          </linearGradient>
-                        </defs>
-                        <XAxis dataKey="label" hide />
-                        <ChartTooltip
-                          contentStyle={{
-                            background: "var(--color-bg-elevated)",
-                            border: "1px solid var(--color-border-subtle)",
-                            borderRadius: "6px",
-                            fontSize: "11px",
-                          }}
-                        />
-                        <Area
-                          type="monotone"
-                          dataKey="activity"
-                          stroke="var(--color-purple)"
-                          fill="url(#activityFill)"
-                          strokeWidth={2}
-                        />
-                      </AreaChart>
-                    </ResponsiveContainer>
-                  </div>
+                  {!isDemo && events.length === 0 ? (
+                    <div className="mt-4 rounded border border-dashed border-[var(--color-border-subtle)] bg-[var(--color-bg-primary)]/40 py-10 px-4 text-center text-xs text-[var(--color-text-secondary)]">
+                      No signal velocity yet — send your first wave to track 24h opens, clicks, and
+                      replies.
+                    </div>
+                  ) : (
+                    <div className="mt-4 h-32" aria-label="Campaign activity sparkline">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <AreaChart data={trend} margin={{ top: 8, right: 0, left: 0, bottom: 0 }}>
+                          <defs>
+                            <linearGradient id="activityFill" x1="0" y1="0" x2="0" y2="1">
+                              <stop
+                                offset="0%"
+                                stopColor="var(--color-purple)"
+                                stopOpacity={0.35}
+                              />
+                              <stop offset="100%" stopColor="var(--color-purple)" stopOpacity={0} />
+                            </linearGradient>
+                          </defs>
+                          <XAxis dataKey="label" hide />
+                          <ChartTooltip
+                            contentStyle={{
+                              background: "var(--color-bg-elevated)",
+                              border: "1px solid var(--color-border-subtle)",
+                              borderRadius: "6px",
+                              fontSize: "11px",
+                            }}
+                          />
+                          <Area
+                            type="monotone"
+                            dataKey="activity"
+                            stroke="var(--color-purple)"
+                            fill="url(#activityFill)"
+                            strokeWidth={2}
+                          />
+                        </AreaChart>
+                      </ResponsiveContainer>
+                    </div>
+                  )}
                   <div className="mt-3 grid grid-cols-2 gap-3 border-t border-[var(--color-border-subtle)] pt-4">
                     <MiniMetric label="Open rate" value={Math.round(openRate)} />
                     <MiniMetric label="Click intent" value={Math.round(clickRate)} />

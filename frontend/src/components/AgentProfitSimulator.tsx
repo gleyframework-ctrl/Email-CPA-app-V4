@@ -146,7 +146,7 @@ export function AgentProfitSimulator({
     () =>
       initialDraft?.inputs ?? {
         ...DEFAULT_SIMULATOR_INPUTS,
-        cpaPayout: initialCpaPayout && initialCpaPayout > 0 ? initialCpaPayout : 1250,
+        cpaPayout: initialCpaPayout && initialCpaPayout > 0 ? initialCpaPayout : 5,
       },
   );
   const [contexts, setContexts] = useState<TrainingContextEntry[]>(() => getTrainingContexts());
@@ -488,7 +488,7 @@ export function AgentProfitSimulator({
     setDraftSavedAt(null);
     setInputs({
       ...DEFAULT_SIMULATOR_INPUTS,
-      cpaPayout: initialCpaPayout && initialCpaPayout > 0 ? initialCpaPayout : 1250,
+      cpaPayout: initialCpaPayout && initialCpaPayout > 0 ? initialCpaPayout : 5,
     });
     setWhatIfPrompt(WHAT_IF_PRESETS[0].prompt);
     setRoiThresholdPct(DEFAULT_ROI_ALERT_THRESHOLD_PCT);
@@ -845,11 +845,11 @@ export function AgentProfitSimulator({
                     aria-hidden="true"
                   />
                   <label htmlFor="sim-cpa-payout" className="cursor-pointer">
-                    Money per Sale ($)
+                    Payout per Action ($)
                   </label>
                   <HelpTip
-                    label="Money per Sale"
-                    text="How much cash you earn each time one person buys your offer."
+                    label="Payout per Action"
+                    text="How much commission you earn each time a lead qualifies or converts (e.g., $5 CPL or $27.75 CPS)."
                   />
                 </span>
                 <span className="font-semibold text-[var(--color-gold)]">
@@ -859,9 +859,9 @@ export function AgentProfitSimulator({
               <input
                 id="sim-cpa-payout"
                 type="range"
-                min={100}
-                max={5000}
-                step={50}
+                min={1}
+                max={2500}
+                step={0.5}
                 value={inputs.cpaPayout}
                 onChange={(e) => updateField("cpaPayout", Number(e.target.value))}
                 className="w-full accent-[var(--color-gold)] cursor-pointer"
@@ -2013,9 +2013,8 @@ export function AgentProfitSimulator({
           </AlertDialogHeader>
 
           <div className="rounded-md border border-[var(--color-border-subtle)] bg-[var(--color-bg-primary)]/70 px-3 py-2.5 font-mono text-[11px] text-[var(--color-text-secondary)] tabular-nums">
-            $
-            {initialCpaPayout && initialCpaPayout > 0 ? initialCpaPayout.toLocaleString() : "1,250"}{" "}
-            CPA · 5,000 Emails/Mo · 44% Open · 10.5% Click · 6.2% Buyer Rate
+            ${initialCpaPayout && initialCpaPayout > 0 ? initialCpaPayout.toLocaleString() : "5"}{" "}
+            Payout · 5,000 Emails/Mo · 44% Open · 10.5% Click · 6.2% Conversion
           </div>
 
           <AlertDialogFooter className="gap-2 sm:gap-2">

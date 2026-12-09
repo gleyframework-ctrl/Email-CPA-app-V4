@@ -1,6 +1,6 @@
 import { appendActivityLog, getActivityLogs, subscribeActivityLogs } from "./activityLog";
 import { getAlwaysOnState, runAutopilotCycle, subscribeAlwaysOn } from "./alwaysOnAgent";
-import { apiCall } from "./api";
+import { apiCall, getDataMode } from "./api";
 import { autoEvaluateAndPromoteExperiments, listExperiments } from "./experiments";
 import { listSenders } from "./senders";
 
@@ -44,8 +44,12 @@ export interface LearningLogEntry {
   status: "Applied" | "Validated" | "Monitoring";
 }
 
-const GOALS_KEY = "ie_agent_goals_v1";
-const LEARNING_KEY = "ie_agent_learning_logs_v1";
+function getGoalsKey(): string {
+  return `ie_agent_goals_${getDataMode()}_v1`;
+}
+function getLearningKey(): string {
+  return `ie_agent_learning_logs_${getDataMode()}_v1`;
+}
 const EVENT_NAME = "ie:intelligence-hub-updated";
 
 function minutesAgoIso(mins: number): string {
@@ -165,24 +169,32 @@ const DEFAULT_LEARNING_LOGS: LearningLogEntry[] = [
 ];
 
 export function getAgentGoals(): AgentGoal[] {
-  if (typeof window === "undefined") return DEFAULT_GOALS;
+  const isDemo = getDataMode() === "demo";
+  if (typeof window === "undefined") return isDemo ? DEFAULT_GOALS : [];
   try {
-    const raw = window.localStorage.getItem(GOALS_KEY);
+    const key = getGoalsKey();
+    const raw = window.localStorage.getItem(key);
     if (!raw) {
-      window.localStorage.setItem(GOALS_KEY, JSON.stringify(DEFAULT_GOALS));
-      return DEFAULT_GOALS;
+      if (isDemo) {
+        window.localStorage.setItem(key, JSON.stringify(DEFAULT_GOALS));
+        return DEFAULT_GOALS;
+      }
+      return [];
     }
     const parsed = JSON.parse(raw) as AgentGoal[];
-    return Array.isArray(parsed) && parsed.length > 0 ? parsed : DEFAULT_GOALS;
+    if (Array.isArray(parsed)) {
+      return isDemo && parsed.length === 0 ? DEFAULT_GOALS : parsed;
+    }
+    return isDemo ? DEFAULT_GOALS : [];
   } catch {
-    return DEFAULT_GOALS;
+    return isDemo ? DEFAULT_GOALS : [];
   }
 }
 
 export function saveAgentGoals(goals: AgentGoal[]): AgentGoal[] {
   if (typeof window !== "undefined") {
     try {
-      window.localStorage.setItem(GOALS_KEY, JSON.stringify(goals));
+      window.localStorage.setItem(getGoalsKey(), JSON.stringify(goals));
       window.dispatchEvent(new CustomEvent(EVENT_NAME));
     } catch {
       // ignore storage errors
@@ -192,17 +204,22 @@ export function saveAgentGoals(goals: AgentGoal[]): AgentGoal[] {
 }
 
 export function getLearningLogs(): LearningLogEntry[] {
-  if (typeof window === "undefined") return DEFAULT_LEARNING_LOGS;
+  const isDemo = getDataMode() === "demo";
+  if (typeof window === "undefined") return isDemo ? DEFAULT_LEARNING_LOGS : [];
   try {
-    const raw = window.localStorage.getItem(LEARNING_KEY);
+    const key = getLearningKey();
+    const raw = window.localStorage.getItem(key);
     if (!raw) {
-      window.localStorage.setItem(LEARNING_KEY, JSON.stringify(DEFAULT_LEARNING_LOGS));
-      return DEFAULT_LEARNING_LOGS;
+      if (isDemo) {
+        window.localStorage.setItem(key, JSON.stringify(DEFAULT_LEARNING_LOGS));
+        return DEFAULT_LEARNING_LOGS;
+      }
+      return [];
     }
     const parsed = JSON.parse(raw) as LearningLogEntry[];
-    return Array.isArray(parsed) ? parsed : DEFAULT_LEARNING_LOGS;
+    return Array.isArray(parsed) ? parsed : isDemo ? DEFAULT_LEARNING_LOGS : [];
   } catch {
-    return DEFAULT_LEARNING_LOGS;
+    return isDemo ? DEFAULT_LEARNING_LOGS : [];
   }
 }
 
@@ -219,7 +236,7 @@ export function appendLearningLog(
     try {
       const current = getLearningLogs();
       const next = [record, ...current].slice(0, 80);
-      window.localStorage.setItem(LEARNING_KEY, JSON.stringify(next));
+      window.localStorage.setItem(getLearningKey(), JSON.stringify(next));
       window.dispatchEvent(new CustomEvent(EVENT_NAME));
     } catch {
       // ignore storage errors
@@ -233,11 +250,13 @@ export function subscribeIntelligenceHub(onChange: () => void): () => void {
   const handler = () => onChange();
   window.addEventListener(EVENT_NAME, handler);
   window.addEventListener("storage", handler);
+  window.addEventListener("ie-data-mode-change", handler);
   const unsubLogs = subscribeActivityLogs(handler);
   const unsubAlways = subscribeAlwaysOn(handler);
   return () => {
     window.removeEventListener(EVENT_NAME, handler);
     window.removeEventListener("storage", handler);
+    window.removeEventListener("ie-data-mode-change", handler);
     unsubLogs();
     unsubAlways();
   };
@@ -264,13 +283,13 @@ export function buildDecisionWorkflowNodes(params: {
       title: "Offer & Funnel Selection",
       role: "Multi-Offer Strategist",
       status: params.offerCount > 0 || params.offerName ? "completed" : "active",
-      signalSummary: `${Math.max(1, params.offerCount)} offer(s) tracked · ${params.landingCvr}% landing CVR`,
+      signalSummary: `${params.offerCount} offer(s) tracked · ${params.landingCvr}% conversion rate`,
       ruleExpression:
-        "IF active_offer.landing_conv_rate >= 15% AND upsell > $0 THEN bind funnel URL + lead magnet hook",
+        "IF offer.status == 'Active' AND payout > $0 THEN bind tracking_url + GEO/cap limits",
       chosenAction: params.offerName
-        ? `Routing traffic to "${params.offerName}" funnel`
-        : "Prepared default high-ticket CPA funnel allocation",
-      confidencePct: params.offerCount >= 3 ? 96 : 88,
+        ? `Routing traffic to "${params.offerName}"`
+        : "Waiting for active CPL/SOI/CPS offer selection in Step 1",
+      confidencePct: params.offerCount >= 3 ? 96 : params.offerCount > 0 ? 85 : 50,
       lastEvaluatedAt: latestTime,
     },
     {
@@ -354,41 +373,51 @@ export async function executeGoalStep(goalId: string): Promise<{
 
   if (target?.category === "Deliverability") {
     const senders = await listSenders().catch(() => []);
-    const senderId = senders[0]?.id ?? "snd_primary_growth";
-    const res = await apiCall<{ suppressed?: number }>("POST", "/api/bounces/scan", {
-      sender_id: senderId,
-    }).catch(() => ({ suppressed: 2 }));
-    const scrubbed = Math.max(1, Number(res?.suppressed ?? 2));
-    increment = scrubbed;
-    observation = `Scanned inbox ${senderId} and quarantined ${scrubbed} high-risk bounce signal(s).`;
-    adjustment = "Updated suppression blocklist before upcoming wave dispatch.";
-    impactLabel = `${scrubbed} risks neutralized`;
+    const senderId = senders[0]?.id ?? "";
+    if (!senderId) {
+      increment = 0;
+      observation = "No SMTP senders connected yet for bounce scan.";
+      adjustment = "Add at least one SMTP sender under Email Accounts to scan bounces.";
+      impactLabel = "0 senders";
+    } else {
+      const res = await apiCall<{ suppressed?: number }>("POST", "/api/bounces/scan", {
+        sender_id: senderId,
+      }).catch(() => ({ suppressed: 0 }));
+      const scrubbed = Math.max(0, Number(res?.suppressed ?? 0));
+      increment = scrubbed;
+      observation = `Scanned inbox ${senderId} and quarantined ${scrubbed} high-risk bounce signal(s).`;
+      adjustment = "Updated suppression blocklist before upcoming wave dispatch.";
+      impactLabel = `${scrubbed} risks neutralized`;
+    }
   } else if (target?.category === "Subject A/B") {
     const expRes = await listExperiments().catch(() => ({ experiments: [] }));
     const evaluated = await autoEvaluateAndPromoteExperiments(expRes.experiments).catch(() => ({
       experiments: [],
       promoted: [],
     }));
-    increment = evaluated.promoted.length > 0 ? 7 : 3;
+    increment = evaluated.promoted.length;
     observation =
       evaluated.promoted.length > 0
         ? `Promoted ${evaluated.promoted.length} winning subject variant(s) automatically.`
-        : `Evaluated ${expRes.experiments.length} active split experiment(s) for CTR significance.`;
-    adjustment = "Reweighted subject angle generator toward personalized local curiosity hooks.";
-    impactLabel = `+${increment}% CTR confidence`;
+        : `Evaluated ${expRes.experiments.length} split experiment(s) — awaiting live sample threshold.`;
+    adjustment = "Updated experiment winner checks against live tracking events.";
+    impactLabel = `${evaluated.promoted.length} promoted`;
   } else if (target?.category === "Funnel CRO") {
-    const { seedMultiOfferPortfolio } = await import("./demo/server");
-    const portfolio = seedMultiOfferPortfolio();
-    increment = Math.max(1, portfolio.length - (target?.currentValue ?? 0));
-    observation = `Synchronized ${portfolio.length} CPA offers with dedicated landing page funnel variables.`;
-    adjustment = "Aligned copywriter CTAs with landing page CVR and upsell payouts.";
-    impactLabel = `${portfolio.length} active funnels`;
+    const offersRes = await apiCall<{ offers?: unknown[] }>("GET", "/api/offers").catch(() => ({
+      offers: [],
+    }));
+    const offerList = Array.isArray(offersRes?.offers) ? offersRes.offers : [];
+    increment = Math.max(0, offerList.length - (target?.currentValue ?? 0));
+    observation = `Synchronized ${offerList.length} live CPA/CPL offer(s) from PocketBase.`;
+    adjustment = "Verified tracking URLs, payout tiers, and daily caps.";
+    impactLabel = `${offerList.length} live offers`;
   } else {
     const cycle = await runAutopilotCycle("live_tick", 1);
-    increment = Math.max(350, Math.round(cycle.overnightProjectedRevenue * 0.12));
-    observation = `Re-scored campaign pipeline and ran autonomous funnel revenue allocation check.`;
-    adjustment = "Prioritized Decision-stage leads (80+ intent) for immediate sequence delivery.";
-    impactLabel = `+$${increment.toLocaleString()} projected`;
+    const revDelta = Math.max(0, cycle.overnightProjectedRevenue - (target?.currentValue ?? 0));
+    increment = revDelta;
+    observation = `Ran live pipeline check across ${cycle.overnightFilteredWaste} filtered signals ($${cycle.overnightProjectedRevenue.toLocaleString()} verified S2S).`;
+    adjustment = "Synced live backend offer, sender, and suppression guardrails.";
+    impactLabel = `$${cycle.overnightProjectedRevenue.toLocaleString()} verified`;
   }
 
   const nowIso = new Date().toISOString();

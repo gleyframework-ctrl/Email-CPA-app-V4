@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { getDataMode } from "@/lib/api";
 
 export type SegmentTier = "priority" | "standard";
 export type ActivityTrend = "Peak" | "Rising" | "Steady";
@@ -48,11 +49,20 @@ export interface SegmentSyncEvent {
   timestamp: string;
 }
 
-const SEGMENTS_KEY = "ie_smart_segments_v1";
+const SEGMENTS_KEY_PREFIX = "ie_smart_segments";
 const CONFIG_KEY = "ie_smart_segment_config_v1";
-const SYNC_LOG_KEY = "ie_smart_segment_events_v1";
+const SYNC_LOG_KEY_PREFIX = "ie_smart_segment_events";
 const UPDATE_EVENT = "ie:smart-segments-updated";
+const DATA_MODE_EVENT = "ie-data-mode-change";
 const MAX_SYNC_LOGS = 120;
+
+function getSegmentsKey(): string {
+  return `${SEGMENTS_KEY_PREFIX}_${getDataMode()}_v1`;
+}
+
+function getSyncLogKey(): string {
+  return `${SYNC_LOG_KEY_PREFIX}_${getDataMode()}_v1`;
+}
 
 export const DEFAULT_SMART_SEGMENT_CONFIG: SmartSegmentSyncConfig = {
   autoSyncEnabled: true,
@@ -125,7 +135,7 @@ function sortContacts(list: SegmentContact[]): SegmentContact[] {
 export function loadSmartSegments(): SegmentContact[] {
   if (typeof window === "undefined") return [];
   try {
-    const raw = window.localStorage.getItem(SEGMENTS_KEY);
+    const raw = window.localStorage.getItem(getSegmentsKey());
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? sortContacts(parsed as SegmentContact[]) : [];
@@ -138,7 +148,7 @@ function saveSmartSegments(contacts: SegmentContact[]): SegmentContact[] {
   const sorted = sortContacts(contacts);
   if (typeof window !== "undefined") {
     try {
-      window.localStorage.setItem(SEGMENTS_KEY, JSON.stringify(sorted));
+      window.localStorage.setItem(getSegmentsKey(), JSON.stringify(sorted));
       emitUpdate();
     } catch {
       /* ignore storage errors */
@@ -150,7 +160,7 @@ function saveSmartSegments(contacts: SegmentContact[]): SegmentContact[] {
 export function loadSegmentSyncLog(): SegmentSyncEvent[] {
   if (typeof window === "undefined") return [];
   try {
-    const raw = window.localStorage.getItem(SYNC_LOG_KEY);
+    const raw = window.localStorage.getItem(getSyncLogKey());
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -166,7 +176,7 @@ function saveSegmentSyncLog(events: SegmentSyncEvent[]): SegmentSyncEvent[] {
     .slice(0, MAX_SYNC_LOGS);
   if (typeof window !== "undefined") {
     try {
-      window.localStorage.setItem(SYNC_LOG_KEY, JSON.stringify(trimmed));
+      window.localStorage.setItem(getSyncLogKey(), JSON.stringify(trimmed));
       emitUpdate();
     } catch {
       /* ignore storage errors */
@@ -349,6 +359,114 @@ export function syncSmartSegmentsFromActivity(
   };
 }
 
+export function replaceLiveSmartSegments(
+  leads: SegmentLeadInput[],
+  config: SmartSegmentSyncConfig,
+  options?: {
+    sourceCampaign?: string;
+    forceRun?: boolean;
+  },
+): {
+  contacts: SegmentContact[];
+  newlyPromoted: SegmentContact[];
+  totalPriority: number;
+  totalStandard: number;
+  events: SegmentSyncEvent[];
+} {
+  const existingContacts = loadSmartSegments();
+  const existingMap = new Map(existingContacts.map((c) => [c.email.toLowerCase(), c]));
+  const existingEvents = loadSegmentSyncLog();
+
+  if (!config.autoSyncEnabled && !options?.forceRun) {
+    const priorityCount = existingContacts.filter((c) => c.segment === "priority").length;
+    return {
+      contacts: existingContacts,
+      newlyPromoted: [],
+      totalPriority: priorityCount,
+      totalStandard: existingContacts.length - priorityCount,
+      events: existingEvents,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const sourceCampaign = options?.sourceCampaign?.trim() || "Live Tracking & Replies";
+  const nextContacts: SegmentContact[] = [];
+  const newlyPromoted: SegmentContact[] = [];
+  const newEvents: SegmentSyncEvent[] = [];
+
+  for (const lead of leads) {
+    const key = lead.email.trim().toLowerCase();
+    if (!key) continue;
+    if (lead.opens <= 0 && lead.clicks <= 0 && lead.replies <= 0) continue;
+
+    const prev = existingMap.get(key);
+    const latest = lead.latest || prev?.latestActivityAt || nowIso;
+    const evaluation = evaluatePriorityQualification(
+      {
+        email: key,
+        opens: lead.opens,
+        clicks: lead.clicks,
+        replies: lead.replies,
+        latest,
+      },
+      config,
+    );
+
+    const wasPriority = prev?.segment === "priority";
+    const nextSegment: SegmentTier = evaluation.qualifies ? "priority" : "standard";
+
+    const nextContact: SegmentContact = {
+      email: key,
+      segment: nextSegment,
+      opens: lead.opens,
+      clicks: lead.clicks,
+      replies: lead.replies,
+      engagementScore: evaluation.score,
+      trend: evaluation.trend,
+      latestActivityAt: latest,
+      promotedAt: nextSegment === "priority" ? (prev?.promotedAt ?? latest) : undefined,
+      sourceCampaign:
+        nextSegment === "priority" ? (prev?.sourceCampaign ?? sourceCampaign) : sourceCampaign,
+      promotionReason:
+        nextSegment === "priority"
+          ? (prev?.promotionReason ?? evaluation.reason)
+          : evaluation.reason,
+    };
+
+    nextContacts.push(nextContact);
+
+    if (!wasPriority && nextSegment === "priority") {
+      newlyPromoted.push(nextContact);
+      newEvents.push({
+        id: `seg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        email: key,
+        fromSegment: prev ? "standard" : "new",
+        toSegment: "priority",
+        score: evaluation.score,
+        opens: lead.opens,
+        clicks: lead.clicks,
+        replies: lead.replies,
+        reason: evaluation.reason,
+        sourceCampaign,
+        timestamp: latest,
+      });
+    }
+  }
+
+  const savedContacts = saveSmartSegments(nextContacts);
+  const savedEvents =
+    newEvents.length > 0 ? saveSegmentSyncLog([...newEvents, ...existingEvents]) : existingEvents;
+  const totalPriority = savedContacts.filter((c) => c.segment === "priority").length;
+
+  return {
+    contacts: savedContacts,
+    newlyPromoted,
+    totalPriority,
+    totalStandard: savedContacts.length - totalPriority,
+    events: savedEvents,
+  };
+}
+
 export function moveContactSegment(
   email: string,
   targetSegment: SegmentTier,
@@ -427,6 +545,16 @@ export function buildBaselineSegmentLeads(): SegmentLeadInput[] {
 
 export function simulateHighIntentActivityBurst(config: SmartSegmentSyncConfig) {
   const existing = loadSmartSegments();
+  if (getDataMode() !== "demo") {
+    const priorityCount = existing.filter((c) => c.segment === "priority").length;
+    return {
+      contacts: existing,
+      newlyPromoted: [],
+      totalPriority: priorityCount,
+      totalStandard: existing.length - priorityCount,
+      events: loadSegmentSyncLog(),
+    };
+  }
   const candidates = existing.filter((c) => c.segment === "standard");
   const nowIso = new Date().toISOString();
 
@@ -505,18 +633,23 @@ export function useSmartSegments() {
   }, []);
 
   useEffect(() => {
-    // Seed baseline contacts cleanly if storage is empty on first visit
-    if (loadSmartSegments().length === 0) {
-      syncSmartSegmentsFromActivity(buildBaselineSegmentLeads(), loadSmartSegmentConfig(), {
-        sourceCampaign: "Initial Baseline Sync",
-        forceRun: true,
-      });
-    }
-    refresh();
+    // Seed representative sample contacts only in Practice Mode ("demo")
+    const syncInitial = () => {
+      if (getDataMode() === "demo" && loadSmartSegments().length === 0) {
+        syncSmartSegmentsFromActivity(buildBaselineSegmentLeads(), loadSmartSegmentConfig(), {
+          sourceCampaign: "Initial Baseline Sync",
+          forceRun: true,
+        });
+      }
+      refresh();
+    };
+    syncInitial();
     window.addEventListener(UPDATE_EVENT, refresh);
+    window.addEventListener(DATA_MODE_EVENT, syncInitial);
     window.addEventListener("storage", refresh);
     return () => {
       window.removeEventListener(UPDATE_EVENT, refresh);
+      window.removeEventListener(DATA_MODE_EVENT, syncInitial);
       window.removeEventListener("storage", refresh);
     };
   }, [refresh]);

@@ -39,6 +39,21 @@ export class GeminiConfigError extends Error {
   }
 }
 
+function rethrowIfInvalidApiKey(error: unknown): never {
+  if (error instanceof GeminiConfigError) throw error;
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  if (
+    msg.includes("API_KEY_INVALID") ||
+    msg.includes("API key not valid") ||
+    msg.includes("API key expired")
+  ) {
+    throw new GeminiConfigError(
+      "GEMINI_API_KEY is missing or invalid in this environment. Set a valid Gemini API key in Secrets to enable live Gemini AI scenario projections.",
+    );
+  }
+  throw error instanceof Error ? error : new Error(msg || "Gemini request failed.");
+}
+
 export async function runAiProfitSimulation(
   payload: ProfitSimRequestPayload,
 ): Promise<ProfitSimAiResult> {
@@ -59,73 +74,78 @@ export async function runAiProfitSimulation(
     "- Output concise, executive-grade text without fluff.",
   ].join("\n");
 
-  const response = await ai.models.generateContent({
-    model: MODEL_NAME,
-    contents: prompt,
-    config: {
-      systemInstruction:
-        "You are a principal quantitative CPA revenue architect and outbound deliverability strategist. Return strictly valid JSON matching the schema.",
-      thinkingConfig: { thinkingLevel: ThinkingLevel.XHIGH },
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          readinessScore: { type: Type.INTEGER },
-          executiveVerdict: { type: Type.STRING },
-          bottleneckDiagnosis: { type: Type.STRING },
-          scenarios: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                name: { type: Type.STRING },
-                horizonLabel: { type: Type.STRING },
-                projectedCvrPct: { type: Type.NUMBER },
-                projectedVolume: { type: Type.INTEGER },
-                projectedRevenue: { type: Type.NUMBER },
-                projectedNetProfit: { type: Type.NUMBER },
-                projectedRoiPct: { type: Type.NUMBER },
-                keyDriver: { type: Type.STRING },
-                riskNote: { type: Type.STRING },
+  let response;
+  try {
+    response = await ai.models.generateContent({
+      model: MODEL_NAME,
+      contents: prompt,
+      config: {
+        systemInstruction:
+          "You are a principal quantitative CPA revenue architect and outbound deliverability strategist. Return strictly valid JSON matching the schema.",
+        thinkingConfig: { thinkingLevel: ThinkingLevel.XHIGH },
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            readinessScore: { type: Type.INTEGER },
+            executiveVerdict: { type: Type.STRING },
+            bottleneckDiagnosis: { type: Type.STRING },
+            scenarios: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  name: { type: Type.STRING },
+                  horizonLabel: { type: Type.STRING },
+                  projectedCvrPct: { type: Type.NUMBER },
+                  projectedVolume: { type: Type.INTEGER },
+                  projectedRevenue: { type: Type.NUMBER },
+                  projectedNetProfit: { type: Type.NUMBER },
+                  projectedRoiPct: { type: Type.NUMBER },
+                  keyDriver: { type: Type.STRING },
+                  riskNote: { type: Type.STRING },
+                },
+                required: [
+                  "name",
+                  "horizonLabel",
+                  "projectedCvrPct",
+                  "projectedVolume",
+                  "projectedRevenue",
+                  "projectedNetProfit",
+                  "projectedRoiPct",
+                  "keyDriver",
+                  "riskNote",
+                ],
               },
-              required: [
-                "name",
-                "horizonLabel",
-                "projectedCvrPct",
-                "projectedVolume",
-                "projectedRevenue",
-                "projectedNetProfit",
-                "projectedRoiPct",
-                "keyDriver",
-                "riskNote",
-              ],
             },
-          },
-          scalingLevers: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                title: { type: Type.STRING },
-                expectedLift: { type: Type.STRING },
-                actionStep: { type: Type.STRING },
+            scalingLevers: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  expectedLift: { type: Type.STRING },
+                  actionStep: { type: Type.STRING },
+                },
+                required: ["title", "expectedLift", "actionStep"],
               },
-              required: ["title", "expectedLift", "actionStep"],
             },
+            recommendedMissionPrompt: { type: Type.STRING },
           },
-          recommendedMissionPrompt: { type: Type.STRING },
+          required: [
+            "readinessScore",
+            "executiveVerdict",
+            "bottleneckDiagnosis",
+            "scenarios",
+            "scalingLevers",
+            "recommendedMissionPrompt",
+          ],
         },
-        required: [
-          "readinessScore",
-          "executiveVerdict",
-          "bottleneckDiagnosis",
-          "scenarios",
-          "scalingLevers",
-          "recommendedMissionPrompt",
-        ],
       },
-    },
-  });
+    });
+  } catch (error) {
+    rethrowIfInvalidApiKey(error);
+  }
 
   const rawText = (response.text ?? "").trim();
   if (!rawText) {
@@ -157,44 +177,49 @@ export async function runAiAgentStrategize(
     "- Keep tacticalSteps concise and actionable (3-5 items).",
   ].join("\n");
 
-  const response = await ai.models.generateContent({
-    model: MODEL_NAME,
-    contents: prompt,
-    config: {
-      systemInstruction:
-        "You are an autonomous multi-agent CPA & outbound growth strategist. Synthesize case studies, deliverability constraints, and funnel conversion economics into sharp tactical decisions.",
-      thinkingConfig: { thinkingLevel: ThinkingLevel.XHIGH },
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          strategicThesis: { type: Type.STRING },
-          highestLeverageBottleneck: { type: Type.STRING },
-          recommendedSubjectA: { type: Type.STRING },
-          recommendedSubjectB: { type: Type.STRING },
-          deliverabilityGuardrail: { type: Type.STRING },
-          funnelCroAdjustment: { type: Type.STRING },
-          projectedLiftSummary: { type: Type.STRING },
-          tacticalSteps: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
+  let response;
+  try {
+    response = await ai.models.generateContent({
+      model: MODEL_NAME,
+      contents: prompt,
+      config: {
+        systemInstruction:
+          "You are an autonomous multi-agent CPA & outbound growth strategist. Synthesize case studies, deliverability constraints, and funnel conversion economics into sharp tactical decisions.",
+        thinkingConfig: { thinkingLevel: ThinkingLevel.XHIGH },
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            strategicThesis: { type: Type.STRING },
+            highestLeverageBottleneck: { type: Type.STRING },
+            recommendedSubjectA: { type: Type.STRING },
+            recommendedSubjectB: { type: Type.STRING },
+            deliverabilityGuardrail: { type: Type.STRING },
+            funnelCroAdjustment: { type: Type.STRING },
+            projectedLiftSummary: { type: Type.STRING },
+            tacticalSteps: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+            confidencePct: { type: Type.INTEGER },
           },
-          confidencePct: { type: Type.INTEGER },
+          required: [
+            "strategicThesis",
+            "highestLeverageBottleneck",
+            "recommendedSubjectA",
+            "recommendedSubjectB",
+            "deliverabilityGuardrail",
+            "funnelCroAdjustment",
+            "projectedLiftSummary",
+            "tacticalSteps",
+            "confidencePct",
+          ],
         },
-        required: [
-          "strategicThesis",
-          "highestLeverageBottleneck",
-          "recommendedSubjectA",
-          "recommendedSubjectB",
-          "deliverabilityGuardrail",
-          "funnelCroAdjustment",
-          "projectedLiftSummary",
-          "tacticalSteps",
-          "confidencePct",
-        ],
       },
-    },
-  });
+    });
+  } catch (error) {
+    rethrowIfInvalidApiKey(error);
+  }
 
   const rawText = (response.text ?? "").trim();
   if (!rawText) {

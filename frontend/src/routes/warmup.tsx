@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   ArrowRight,
   Calendar,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Flame,
   Gauge,
@@ -19,6 +21,7 @@ import {
   Search,
   Shield,
   ShieldCheck,
+  Sparkles,
   TrendingUp,
   Zap,
 } from "lucide-react";
@@ -41,6 +44,7 @@ import {
   ALL_WEEKDAYS,
   buildWarmupSchedule,
   calcEffectiveLimit,
+  deduplicateSendersStrict,
   DEFAULT_ACTIVE_DAYS,
   defaultDomainPolicy,
   errMsg,
@@ -203,6 +207,7 @@ function WarmupSchedulerPage() {
   const [drafts, setDrafts] = useState<Record<string, ScheduleDraft>>({});
   const [policies, setPolicies] = useState<Record<string, DomainProtectionPolicy>>({});
   const [loading, setLoading] = useState(true);
+  const [deduping, setDeduping] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [backendConnected, setBackendConnected] = useState(false);
@@ -216,6 +221,7 @@ function WarmupSchedulerPage() {
 
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<StatusFilter>("all");
+  const [expandedDomains, setExpandedDomains] = useState<Record<string, boolean>>({});
   const [projectionDays, setProjectionDays] = useState<14 | 30>(14);
   const optimalWindow = useMemo(() => getSavedOptimalSendWindow(), []);
 
@@ -342,6 +348,68 @@ function WarmupSchedulerPage() {
       return hay.includes(q);
     });
   }, [senders, search, filter]);
+
+  const senderIdentityKey = (s: Sender): string => {
+    const port = Number.isFinite(Number(s.port)) && Number(s.port) > 0 ? Number(s.port) : 587;
+    return [
+      String(s.host ?? "")
+        .trim()
+        .toLowerCase(),
+      String(port),
+      String(s.from_email ?? "")
+        .trim()
+        .toLowerCase(),
+      String(s.username ?? "")
+        .trim()
+        .toLowerCase(),
+    ].join("|");
+  };
+
+  const duplicateCount = useMemo(() => {
+    const seen = new Set<string>();
+    let dups = 0;
+    for (const s of senders) {
+      const key = senderIdentityKey(s);
+      if (seen.has(key)) dups += 1;
+      else seen.add(key);
+    }
+    return dups;
+  }, [senders]);
+
+  const domainGroups = useMemo(() => {
+    const grouped = new Map<string, Sender[]>();
+    for (const s of filtered) {
+      const dom = getSenderDomain(s);
+      const bucket = grouped.get(dom);
+      if (bucket) bucket.push(s);
+      else grouped.set(dom, [s]);
+    }
+    return Array.from(grouped.entries()).map(([domain, items]) => {
+      const seen = new Set<string>();
+      let dupInDomain = 0;
+      for (const s of items) {
+        const key = senderIdentityKey(s);
+        if (seen.has(key)) dupInDomain += 1;
+        else seen.add(key);
+      }
+      return { domain, items, duplicateCount: dupInDomain };
+    });
+  }, [filtered]);
+
+  const allSendersByDomain = useMemo(() => {
+    const grouped = new Map<string, Sender[]>();
+    for (const s of senders) {
+      const dom = getSenderDomain(s);
+      const bucket = grouped.get(dom);
+      if (bucket) bucket.push(s);
+      else grouped.set(dom, [s]);
+    }
+    return Array.from(grouped.entries()).map(([domain, items]) => ({ domain, items }));
+  }, [senders]);
+
+  const toggleDomainExpanded = (domain: string) => {
+    setExpandedDomains((prev) => ({ ...prev, [domain]: !prev[domain] }));
+  };
 
   const scheduleData = useMemo(
     () =>
@@ -488,6 +556,25 @@ function WarmupSchedulerPage() {
       toast.error(errMsg(err));
     } finally {
       setSavingPolicy(false);
+    }
+  };
+
+  const handleDeduplicateSenders = async () => {
+    setDeduping(true);
+    try {
+      const res = await deduplicateSendersStrict();
+      await loadAll();
+      if (res.removed > 0) {
+        toast.success(
+          `Removed ${res.removed} duplicate sender${res.removed === 1 ? "" : "s"} (${res.kept} unique kept).`,
+        );
+      } else {
+        toast.info("All senders are already unique (0 duplicates found).");
+      }
+    } catch (err) {
+      toast.error(errMsg(err));
+    } finally {
+      setDeduping(false);
     }
   };
 
@@ -638,10 +725,17 @@ function WarmupSchedulerPage() {
                         aria-label="Select sender to configure schedule"
                         className="pl-8 pr-3 py-1.5 rounded-md bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs font-mono focus:outline-none focus:border-[var(--color-cyan)]"
                       >
-                        {senders.map((s) => (
-                          <option key={s.id} value={s.id}>
-                            {s.label || s.from_email || s.id}
-                          </option>
+                        {allSendersByDomain.map((group) => (
+                          <optgroup
+                            key={group.domain}
+                            label={`${group.domain} (${group.items.length} ${group.items.length === 1 ? "inbox" : "inboxes"})`}
+                          >
+                            {group.items.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.label || s.from_email || s.id}
+                              </option>
+                            ))}
+                          </optgroup>
                         ))}
                       </select>
                     </div>
@@ -1480,7 +1574,8 @@ function WarmupSchedulerPage() {
                   All Inbox Warm-up Schedules
                 </h2>
                 <span className="font-mono text-xs text-[var(--color-text-secondary)] tabular-nums">
-                  {filtered.length} shown
+                  {domainGroups.length} domain{domainGroups.length === 1 ? "" : "s"} ·{" "}
+                  {filtered.length} inbox{filtered.length === 1 ? "" : "es"}
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -1528,6 +1623,26 @@ function WarmupSchedulerPage() {
                 </div>
                 <button
                   type="button"
+                  disabled={deduping || loading}
+                  onClick={handleDeduplicateSenders}
+                  className={`rounded border px-2.5 py-1 text-xs font-mono inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 transition-colors ${
+                    duplicateCount > 0
+                      ? "border-[var(--color-gold)]/70 bg-[var(--color-gold)]/10 text-[var(--color-gold)] hover:bg-[var(--color-gold)]/20"
+                      : "border-[var(--color-border-subtle)] text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)]"
+                  }`}
+                >
+                  {deduping ? (
+                    <Spinner className="h-3 w-3" />
+                  ) : (
+                    <Sparkles className="h-3 w-3" aria-hidden="true" />
+                  )}
+                  Clean Up Duplicate Senders
+                  {duplicateCount > 0 && (
+                    <span className="font-mono text-[11px] tabular-nums">({duplicateCount})</span>
+                  )}
+                </button>
+                <button
+                  type="button"
                   onClick={loadAll}
                   className="text-xs font-mono text-[var(--color-cyan)] inline-flex items-center gap-1.5 px-2 py-1 whitespace-nowrap shrink-0"
                 >
@@ -1554,59 +1669,88 @@ function WarmupSchedulerPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--color-border-subtle)]">
-                  {filtered.map((s) => {
-                    const d = drafts[s.id] ?? toDraft(s);
-                    const dom = getSenderDomain(s);
+                  {domainGroups.flatMap((group) => {
+                    const dom = group.domain;
                     const domPolicy = policies[dom] ?? defaultDomainPolicy(dom);
-                    const day = getWarmupDay(s.warmup_started_at);
-                    const effLimit = getSenderEffectiveLimit(s);
-                    const isSelected = selectedSender?.id === s.id;
-                    const busy = busyId === s.id;
+                    const isExpanded = Boolean(expandedDomains[dom]);
+                    const warmingInGroup = group.items.filter((item) => item.warmup_enabled).length;
+                    const groupEffective = group.items.reduce(
+                      (sum, item) => sum + getSenderEffectiveLimit(item),
+                      0,
+                    );
+                    const groupMax = group.items.reduce(
+                      (sum, item) => sum + Math.max(1, Number(item.daily_cap ?? 50)),
+                      0,
+                    );
+                    const primarySender = group.items[0];
+                    const primaryDraft = drafts[primarySender.id] ?? toDraft(primarySender);
 
-                    return (
+                    const rows = [
                       <tr
-                        key={s.id}
-                        className={`align-top transition-colors ${
-                          isSelected
-                            ? "bg-[var(--color-cyan)]/5"
-                            : "hover:bg-[var(--color-bg-elevated)]/40"
-                        }`}
+                        key={`group_${dom}`}
+                        className="align-top bg-[var(--color-bg-elevated)]/30 hover:bg-[var(--color-bg-elevated)]/55 transition-colors"
                       >
-                        <td className="px-4 py-3 space-y-0.5">
-                          <div className="font-medium text-[var(--color-text-primary)]">
-                            {s.label || s.from_email || s.id}
+                        <td className="px-4 py-3 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => toggleDomainExpanded(dom)}
+                              aria-expanded={isExpanded}
+                              className="inline-flex items-center gap-1.5 font-medium text-[var(--color-text-primary)] hover:text-[var(--color-cyan)] cursor-pointer text-left"
+                            >
+                              {isExpanded ? (
+                                <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                              ) : (
+                                <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                              )}
+                              <span className="font-mono text-[var(--color-cyan)]">{dom}</span>
+                            </button>
+                            <span className="rounded border border-[var(--color-cyan)]/40 bg-[var(--color-cyan)]/10 px-2 py-0.5 font-mono text-[11px] text-[var(--color-cyan)] tabular-nums whitespace-nowrap">
+                              {dom} ({group.items.length}{" "}
+                              {group.items.length === 1 ? "inbox" : "inboxes"})
+                            </span>
+                            {group.duplicateCount > 0 && (
+                              <span className="rounded border border-[var(--color-gold)]/50 bg-[var(--color-gold)]/10 px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-gold)] tabular-nums whitespace-nowrap">
+                                {group.duplicateCount} duplicate
+                                {group.duplicateCount === 1 ? "" : "s"}
+                              </span>
+                            )}
                           </div>
-                          <div className="font-mono text-xs text-[var(--color-text-secondary)]">
-                            {s.from_email ?? s.host ?? "—"} ·{" "}
-                            <span className="text-[var(--color-cyan)]">{dom}</span>
+                          <div className="font-mono text-xs text-[var(--color-text-secondary)] pl-5">
+                            {group.items.length === 1
+                              ? `${primarySender.label || primarySender.from_email || primarySender.id} · ${primarySender.from_email ?? primarySender.host ?? "—"}`
+                              : `${warmingInGroup} warming · ${group.items.length - warmingInGroup} paused`}
                           </div>
                         </td>
                         <td className="px-4 py-3 font-mono text-xs tabular-nums">
                           <div>
-                            Start {d.starting_daily_limit} ·{" "}
-                            {d.ramp_mode === "linear"
-                              ? `+${d.daily_step_increment}/step`
-                              : `+${d.daily_ramp_percentage}%`}{" "}
-                            q{d.ramp_interval_days}d
+                            Start {primaryDraft.starting_daily_limit} ·{" "}
+                            {primaryDraft.ramp_mode === "linear"
+                              ? `+${primaryDraft.daily_step_increment}/step`
+                              : `+${primaryDraft.daily_ramp_percentage}%`}{" "}
+                            q{primaryDraft.ramp_interval_days}d
                           </div>
                           <div className="text-[11px] text-[var(--color-text-secondary)] mt-0.5">
-                            {d.min_delay_seconds}–{d.max_delay_seconds}s random delay
+                            {primaryDraft.min_delay_seconds}–{primaryDraft.max_delay_seconds}s
+                            random delay
                           </div>
                         </td>
                         <td className="px-4 py-3 font-mono text-xs tabular-nums">
                           <div>
-                            {d.send_window_start}–{d.send_window_end}
+                            {primaryDraft.send_window_start}–{primaryDraft.send_window_end}
                           </div>
                           <div className="text-[11px] text-[var(--color-text-secondary)] mt-0.5 uppercase">
-                            {d.active_days.join(" ")}
+                            {primaryDraft.active_days.join(" ")}
                           </div>
                         </td>
                         <td className="px-4 py-3 text-right font-mono text-xs tabular-nums">
                           <div className="text-[var(--color-cyan)] font-semibold">
-                            {effLimit} / {d.daily_cap}
+                            {groupEffective} / {groupMax}
                           </div>
                           <div className="text-[11px] text-[var(--color-text-secondary)] mt-0.5">
-                            {s.warmup_enabled ? `Day ${day}` : "Paused"}
+                            {warmingInGroup > 0
+                              ? `${warmingInGroup}/${group.items.length} active`
+                              : "Paused"}
                           </div>
                         </td>
                         <td className="px-4 py-3 font-mono text-xs tabular-nums text-[var(--color-text-secondary)]">
@@ -1619,41 +1763,131 @@ function WarmupSchedulerPage() {
                           <div className="inline-flex items-center justify-end gap-1.5">
                             <button
                               type="button"
-                              onClick={() => handleSelectSender(s.id)}
+                              onClick={() => toggleDomainExpanded(dom)}
+                              className="rounded border border-[var(--color-border-subtle)] px-2.5 py-1 text-xs font-mono text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              {isExpanded ? "Hide" : `View (${group.items.length})`}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSelectSender(primarySender.id)}
                               className={`rounded border px-2.5 py-1 text-xs font-mono inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors ${
-                                isSelected
+                                selectedSender?.id === primarySender.id
                                   ? "border-[var(--color-cyan)] text-[var(--color-cyan)] bg-[var(--color-cyan)]/10"
                                   : "border-[var(--color-border-subtle)] text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)]"
                               }`}
                             >
                               <Clock className="h-3 w-3" aria-hidden="true" />
-                              {isSelected ? "Editing" : "Configure"}
+                              Configure
                             </button>
-                            {s.warmup_enabled ? (
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() => applyScheduleAction(s, "pause")}
-                                className="rounded border border-[var(--color-border-subtle)] px-2.5 py-1 text-xs font-mono text-[var(--color-gold)] hover:bg-[var(--color-bg-elevated)] inline-flex items-center gap-1 whitespace-nowrap shrink-0"
-                              >
-                                <Pause className="h-3 w-3" aria-hidden="true" />
-                                Pause
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() => applyScheduleAction(s, "start")}
-                                className="btn-gold px-2.5 py-1 text-xs inline-flex items-center gap-1 whitespace-nowrap shrink-0"
-                              >
-                                <Play className="h-3 w-3" aria-hidden="true" />
-                                Start
-                              </button>
-                            )}
                           </div>
                         </td>
-                      </tr>
-                    );
+                      </tr>,
+                    ];
+
+                    if (isExpanded) {
+                      for (const s of group.items) {
+                        const d = drafts[s.id] ?? toDraft(s);
+                        const day = getWarmupDay(s.warmup_started_at);
+                        const effLimit = getSenderEffectiveLimit(s);
+                        const isSelected = selectedSender?.id === s.id;
+                        const busy = busyId === s.id;
+
+                        rows.push(
+                          <tr
+                            key={s.id}
+                            className={`align-top transition-colors ${
+                              isSelected
+                                ? "bg-[var(--color-cyan)]/5"
+                                : "hover:bg-[var(--color-bg-elevated)]/40"
+                            }`}
+                          >
+                            <td className="pl-10 pr-4 py-3 space-y-0.5">
+                              <div className="font-medium text-[var(--color-text-primary)]">
+                                {s.label || s.from_email || s.id}
+                              </div>
+                              <div className="font-mono text-xs text-[var(--color-text-secondary)]">
+                                {s.from_email ?? s.host ?? "—"} ·{" "}
+                                <span className="text-[var(--color-cyan)]">{dom}</span>
+                              </div>
+                            </td>
+                            <td className="px-4 py-3 font-mono text-xs tabular-nums">
+                              <div>
+                                Start {d.starting_daily_limit} ·{" "}
+                                {d.ramp_mode === "linear"
+                                  ? `+${d.daily_step_increment}/step`
+                                  : `+${d.daily_ramp_percentage}%`}{" "}
+                                q{d.ramp_interval_days}d
+                              </div>
+                              <div className="text-[11px] text-[var(--color-text-secondary)] mt-0.5">
+                                {d.min_delay_seconds}–{d.max_delay_seconds}s random delay
+                              </div>
+                            </td>
+                            <td className="px-4 py-3 font-mono text-xs tabular-nums">
+                              <div>
+                                {d.send_window_start}–{d.send_window_end}
+                              </div>
+                              <div className="text-[11px] text-[var(--color-text-secondary)] mt-0.5 uppercase">
+                                {d.active_days.join(" ")}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3 text-right font-mono text-xs tabular-nums">
+                              <div className="text-[var(--color-cyan)] font-semibold">
+                                {effLimit} / {d.daily_cap}
+                              </div>
+                              <div className="text-[11px] text-[var(--color-text-secondary)] mt-0.5">
+                                {s.warmup_enabled ? `Day ${day}` : "Paused"}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3 font-mono text-xs tabular-nums text-[var(--color-text-secondary)]">
+                              <div>Max {domPolicy.max_bounce_rate_pct}% bounce</div>
+                              <div className="text-[11px] mt-0.5">
+                                Domain cap {domPolicy.domain_daily_ceiling}/day
+                              </div>
+                            </td>
+                            <td className="px-4 py-3 text-right">
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleSelectSender(s.id)}
+                                  className={`rounded border px-2.5 py-1 text-xs font-mono inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors ${
+                                    isSelected
+                                      ? "border-[var(--color-cyan)] text-[var(--color-cyan)] bg-[var(--color-cyan)]/10"
+                                      : "border-[var(--color-border-subtle)] text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)]"
+                                  }`}
+                                >
+                                  <Clock className="h-3 w-3" aria-hidden="true" />
+                                  {isSelected ? "Editing" : "Configure"}
+                                </button>
+                                {s.warmup_enabled ? (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => applyScheduleAction(s, "pause")}
+                                    className="rounded border border-[var(--color-border-subtle)] px-2.5 py-1 text-xs font-mono text-[var(--color-gold)] hover:bg-[var(--color-bg-elevated)] inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                                  >
+                                    <Pause className="h-3 w-3" aria-hidden="true" />
+                                    Pause
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => applyScheduleAction(s, "start")}
+                                    className="btn-gold px-2.5 py-1 text-xs inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                                  >
+                                    <Play className="h-3 w-3" aria-hidden="true" />
+                                    Start
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>,
+                        );
+                      }
+                    }
+
+                    return rows;
                   })}
                   {filtered.length === 0 && (
                     <tr>

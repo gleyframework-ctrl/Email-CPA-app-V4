@@ -19,7 +19,11 @@ export interface Sender {
   id: string;
   label?: string;
   host?: string;
+  port?: number;
+  username?: string;
   from_email?: string;
+  created_at?: string;
+  created?: string;
   daily_cap?: number;
   starting_daily_limit?: number;
   daily_ramp_percentage?: number;
@@ -337,6 +341,18 @@ export async function listSendersStrict(): Promise<Sender[]> {
       ? ((r as Record<string, unknown>).senders ?? (r as Record<string, unknown>).items ?? [])
       : [];
   return (arr as Sender[]).map((s) => mergeSenderWarmup(s));
+}
+
+export interface DeduplicateSendersResult {
+  ok: boolean;
+  removed: number;
+  kept: number;
+  deleted_ids?: string[];
+  senders?: Sender[];
+}
+
+export async function deduplicateSendersStrict(): Promise<DeduplicateSendersResult> {
+  return liveApiCall<DeduplicateSendersResult>("POST", "/api/senders/deduplicate", {});
 }
 
 export async function updateSenderWarmupStrict(

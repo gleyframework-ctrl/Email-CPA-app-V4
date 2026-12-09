@@ -106,7 +106,7 @@ export function AgentIntelligenceHubPanel() {
       buildDecisionWorkflowNodes({
         offerCount,
         offerName: state.offerName,
-        landingCvr: state.landingConvRate || 18.5,
+        landingCvr: state.landingConvRate || 0,
         leadCount,
         emailCount,
         senderCount,
@@ -150,15 +150,17 @@ export function AgentIntelligenceHubPanel() {
     try {
       const updated = await runAutopilotCycle("live_tick", 1);
       setAlwaysOn(updated);
+      const revDiff = updated.overnightProjectedRevenue - alwaysOn.overnightProjectedRevenue;
       appendLearningLog({
         category: "Revenue Routing",
-        observation: `Completed live autonomous cycle across ${Math.max(1, offerCount)} offer(s) and ${Math.max(1, senderCount)} sender(s).`,
+        observation: `Completed live audit across ${offerCount} offer(s) and ${senderCount} sender(s).`,
         adjustment:
-          "Verified bounce guardrails, refreshed A/B probability weights, and synced goal progress.",
-        impactLabel: `+$${(updated.overnightProjectedRevenue - alwaysOn.overnightProjectedRevenue).toLocaleString()} lift`,
+          "Verified bounce guardrails, checked A/B experiment signals, and synced PocketBase metrics.",
+        impactLabel:
+          revDiff > 0 ? `+$${revDiff.toLocaleString()} verified` : `${offerCount} offers audited`,
         status: "Applied",
       });
-      toast.success("Autonomous reasoning cycle finished and logged new learning updates.");
+      toast.success("Reasoning cycle finished against live backend data.");
     } finally {
       setRunningCycle(false);
     }
@@ -303,13 +305,13 @@ export function AgentIntelligenceHubPanel() {
               {learningLogs.length} updates
             </div>
             <div className="mt-0.5 text-xs text-[var(--color-text-secondary)]">
-              Synced across {Math.max(1, offerCount)} offer funnel(s)
+              Synced across {offerCount} offer funnel(s)
             </div>
           </div>
           <div>
-            <div className="text-xs text-[var(--color-text-secondary)]">Protected Pipeline</div>
+            <div className="text-xs text-[var(--color-text-secondary)]">Verified S2S Revenue</div>
             <div className="mt-1 font-display text-xl font-semibold text-[var(--color-gold)]">
-              +${alwaysOn.overnightProjectedRevenue.toLocaleString()}
+              ${alwaysOn.overnightProjectedRevenue.toLocaleString()}
             </div>
             <div className="mt-0.5 text-xs text-[var(--color-text-secondary)]">
               {alwaysOn.overnightFilteredWaste} risky leads &amp; bounces filtered
@@ -566,6 +568,13 @@ export function AgentIntelligenceHubPanel() {
         )}
 
         <div className="divide-y divide-[var(--color-border-subtle)]">
+          {goals.length === 0 && (
+            <div className="py-8 text-center text-sm text-[var(--color-text-secondary)]">
+              No live AI goals set yet. Click{" "}
+              <span className="text-[var(--color-text-primary)] font-medium">Add Goal</span> above
+              to track real campaign targets.
+            </div>
+          )}
           {goals.map((goal) => {
             const pct = Math.min(
               100,

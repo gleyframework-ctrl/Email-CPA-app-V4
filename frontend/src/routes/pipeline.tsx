@@ -5,9 +5,10 @@ import { AppShell } from "@/components/AppShell";
 import { EmailAutomationPreview } from "@/components/EmailAutomationPreview";
 import { HelpTip } from "@/components/HelpTip";
 import { SectionAudioExplainer } from "@/components/SectionAudioExplainer";
+import { SubjectSplitPreview } from "@/components/SubjectSplitPreview";
 import { WorkflowProgress } from "@/components/WorkflowProgress";
 import { useCampaign } from "@/context/CampaignContext";
-import { apiFetch, downloadFile } from "@/lib/api";
+import { apiFetch, downloadFile, getDataMode, type DataMode } from "@/lib/api";
 import { usePolling } from "@/hooks/usePolling";
 
 export const Route = createFileRoute("/pipeline")({
@@ -69,9 +70,17 @@ function pickEmailCount(obj: Record<string, unknown>): number | null {
 
 function PipelinePage() {
   const { state, setState } = useCampaign();
+  const [dataMode, setDataMode] = useState<DataMode>(() => getDataMode());
   const [error, setError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [finalStatus, setFinalStatus] = useState<StatusPayload | null>(null);
+
+  useEffect(() => {
+    const syncMode = () => setDataMode(getDataMode());
+    syncMode();
+    window.addEventListener("ie-data-mode-change", syncMode);
+    return () => window.removeEventListener("ie-data-mode-change", syncMode);
+  }, []);
 
   const seedAndRunDemoPipeline = async () => {
     setStarting(true);
@@ -199,27 +208,31 @@ function PipelinePage() {
         <WorkflowProgress currentStep={3} />
         <SectionAudioExplainer sectionId="pipeline" />
 
-        {(!state.offerId || state.mergeStatus !== "complete") && !state.jobId && (
-          <div className="rounded-lg border border-[var(--color-cyan)]/40 bg-[var(--color-cyan)]/10 p-4 flex flex-wrap items-center justify-between gap-3">
-            <div className="text-xs text-[var(--color-text-primary)]">
-              <span className="font-semibold text-[var(--color-cyan)]">Quick Start:</span> Want to
-              try this right away? Run with sample data in 1 click or{" "}
-              <Link to="/upload" className="text-[var(--color-gold)] hover:underline">
-                add your own list first
-              </Link>
-              .
+        {dataMode === "demo" &&
+          (!state.offerId || state.mergeStatus !== "complete") &&
+          !state.jobId && (
+            <div className="rounded-lg border border-[var(--color-cyan)]/40 bg-[var(--color-cyan)]/10 p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="text-xs text-[var(--color-text-primary)]">
+                <span className="font-semibold text-[var(--color-cyan)]">
+                  Practice Mode Quick Start:
+                </span>{" "}
+                Run with sample data in 1 click or{" "}
+                <Link to="/upload" className="text-[var(--color-gold)] hover:underline">
+                  add your own list first
+                </Link>
+                .
+              </div>
+              <button
+                type="button"
+                onClick={seedAndRunDemoPipeline}
+                disabled={starting}
+                className="btn-gold inline-flex items-center gap-1.5 px-3 py-1.5 text-xs whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                {starting ? "Starting…" : "Try with Sample Data"}
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={seedAndRunDemoPipeline}
-              disabled={starting}
-              className="btn-gold inline-flex items-center gap-1.5 px-3 py-1.5 text-xs whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-              {starting ? "Starting…" : "Try with Sample Data"}
-            </button>
-          </div>
-        )}
+          )}
 
         {!state.jobId ? (
           <div className="rounded-lg border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] p-6">
@@ -234,7 +247,9 @@ function PipelinePage() {
             <div className="text-sm text-[var(--color-text-secondary)] mt-1">
               {state.fileId && state.offerId
                 ? `You have ${matched !== null ? matched : "your"} clean contacts ready. Click below and we will write a 3-day email series for each person.`
-                : "Click 'Try with Sample Data' above or finish Steps 1 & 2 first."}
+                : dataMode === "demo"
+                  ? "Click 'Try with Sample Data' above or finish Steps 1 & 2 first."
+                  : "Finish Step 1 (Pick Your Offer) and Step 2 (Add Leads) before writing your live emails."}
             </div>
             <div className="mt-4 flex flex-wrap items-center gap-3">
               <button
@@ -254,7 +269,7 @@ function PipelinePage() {
                   </>
                 )}
               </button>
-              {(!state.fileId || !state.offerId) && (
+              {dataMode === "demo" && (!state.fileId || !state.offerId) && (
                 <button
                   type="button"
                   onClick={seedAndRunDemoPipeline}
@@ -363,6 +378,13 @@ function PipelinePage() {
             </div>
           </div>
         </section>
+
+        <SubjectSplitPreview
+          subjectA={state.subjectA}
+          subjectB={state.subjectB}
+          offerName={state.offerName}
+          niche={state.offerNiche}
+        />
 
         <EmailAutomationPreview />
 

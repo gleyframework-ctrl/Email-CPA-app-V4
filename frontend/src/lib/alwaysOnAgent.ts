@@ -1,5 +1,5 @@
 import { appendActivityLog } from "./activityLog";
-import { apiCall } from "./api";
+import { apiCall, getDataMode } from "./api";
 import { autoEvaluateAndPromoteExperiments, listExperiments } from "./experiments";
 import { listSenders } from "./senders";
 
@@ -14,10 +14,13 @@ export interface AlwaysOnState {
   lastOvernightReport: string;
 }
 
-const STORAGE_KEY = "ie_always_on_autopilot_v1";
 const EVENT_NAME = "ie:always-on-updated";
 
-const DEFAULT_STATE: AlwaysOnState = {
+function getStorageKey(): string {
+  return `ie_always_on_autopilot_${getDataMode()}_v1`;
+}
+
+const DEFAULT_DEMO_STATE: AlwaysOnState = {
   enabled: true,
   lastTickAt: 0,
   overnightCycles: 1,
@@ -26,33 +29,51 @@ const DEFAULT_STATE: AlwaysOnState = {
   overnightFilteredWaste: 14,
   lastRunAt: null,
   lastOvernightReport:
-    "24/7 Autonomous Team standing by: multi-offer rotation, funnel conversion tuning, bounce scrubbers, and A/B split evaluation active.",
+    "24/7 Practice Autopilot active: monitoring offer rotation, bounce scrubbers, and A/B split evaluation.",
 };
 
+const DEFAULT_LIVE_STATE: AlwaysOnState = {
+  enabled: false,
+  lastTickAt: 0,
+  overnightCycles: 0,
+  overnightActionsCount: 0,
+  overnightProjectedRevenue: 0,
+  overnightFilteredWaste: 0,
+  lastRunAt: null,
+  lastOvernightReport:
+    "Standing by in Live Mode. Click Run Reasoning Cycle to audit real senders, bounces, and A/B experiments.",
+};
+
+function getDefaultState(): AlwaysOnState {
+  return getDataMode() === "demo" ? DEFAULT_DEMO_STATE : DEFAULT_LIVE_STATE;
+}
+
 export function getAlwaysOnState(): AlwaysOnState {
-  if (typeof window === "undefined") return DEFAULT_STATE;
+  const defaults = getDefaultState();
+  if (typeof window === "undefined") return defaults;
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const key = getStorageKey();
+    const raw = window.localStorage.getItem(key);
     if (!raw) {
       const initial: AlwaysOnState = {
-        ...DEFAULT_STATE,
+        ...defaults,
         lastTickAt: Date.now(),
-        lastRunAt: new Date().toISOString(),
+        lastRunAt: getDataMode() === "demo" ? new Date().toISOString() : null,
       };
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(initial));
+      window.localStorage.setItem(key, JSON.stringify(initial));
       return initial;
     }
     const parsed = JSON.parse(raw) as Partial<AlwaysOnState>;
-    return { ...DEFAULT_STATE, ...parsed };
+    return { ...defaults, ...parsed };
   } catch {
-    return DEFAULT_STATE;
+    return defaults;
   }
 }
 
 function saveAlwaysOnState(next: AlwaysOnState): AlwaysOnState {
   if (typeof window !== "undefined") {
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      window.localStorage.setItem(getStorageKey(), JSON.stringify(next));
       window.dispatchEvent(new CustomEvent(EVENT_NAME));
     } catch {
       // ignore quota/private mode errors
@@ -76,8 +97,8 @@ export function setAlwaysOnEnabled(enabled: boolean): AlwaysOnState {
     outcome: "success",
     durationMs: 12,
     summary: enabled
-      ? "Background & offline catch-up optimization cycles enabled across all business modules."
-      : "Autonomous sleep catch-up paused by operator.",
+      ? "Background & offline catch-up optimization cycles enabled across active modules."
+      : "Autonomous catch-up paused by operator.",
   });
   return updated;
 }
@@ -87,9 +108,11 @@ export function subscribeAlwaysOn(onChange: () => void): () => void {
   const handler = () => onChange();
   window.addEventListener(EVENT_NAME, handler);
   window.addEventListener("storage", handler);
+  window.addEventListener("ie-data-mode-change", handler);
   return () => {
     window.removeEventListener(EVENT_NAME, handler);
     window.removeEventListener("storage", handler);
+    window.removeEventListener("ie-data-mode-change", handler);
   };
 }
 
@@ -103,6 +126,7 @@ export async function runAutopilotCycle(
 
   inFlightCycle = (async () => {
     const startMs = performance.now();
+    const isDemo = getDataMode() === "demo";
     const current = getAlwaysOnState();
     const effectiveCycles = Math.max(1, Math.min(16, cyclesCount));
 
@@ -110,16 +134,22 @@ export async function runAutopilotCycle(
     let repliesPaused = 0;
     let promotedCount = 0;
     let activeOffersCount = 0;
+    let verifiedRevenueUsd = 0;
 
     try {
-      const [sendersRes, expRes, offersRes] = await Promise.allSettled([
+      const [sendersRes, expRes, offersRes, analyticsRes] = await Promise.allSettled([
         listSenders(),
         listExperiments(),
         apiCall<{ offers?: unknown[] }>("GET", "/api/offers"),
+        apiCall<{ verifiedRevenueUsd?: number }>("GET", "/api/analytics/context"),
       ]);
 
       if (offersRes.status === "fulfilled" && Array.isArray(offersRes.value?.offers)) {
         activeOffersCount = offersRes.value.offers.length;
+      }
+
+      if (analyticsRes.status === "fulfilled") {
+        verifiedRevenueUsd = Number(analyticsRes.value?.verifiedRevenueUsd ?? 0) || 0;
       }
 
       if (sendersRes.status === "fulfilled" && sendersRes.value.length > 0) {
@@ -129,12 +159,12 @@ export async function runAutopilotCycle(
           apiCall<{ replied?: number }>("POST", "/api/replies/scan", { sender_id: sender.id }),
         ]);
         if (bScan.status === "fulfilled") {
-          bouncedSuppressed = (bScan.value?.suppressed ?? 1) * effectiveCycles;
+          bouncedSuppressed = Number(bScan.value?.suppressed ?? 0) || 0;
         }
         if (rScan.status === "fulfilled") {
-          repliesPaused = (rScan.value?.replied ?? 1) * effectiveCycles;
+          repliesPaused = Number(rScan.value?.replied ?? 0) || 0;
         }
-      } else {
+      } else if (isDemo) {
         bouncedSuppressed = effectiveCycles;
         repliesPaused = effectiveCycles;
       }
@@ -144,28 +174,33 @@ export async function runAutopilotCycle(
         promotedCount = evalRes.promoted.length;
       }
     } catch {
-      // keep autonomous optimization resilient even during transient network issues
+      // keep cycle resilient during transient network errors
     }
 
-    const actionsPerformed = Math.max(2, effectiveCycles * 3 + promotedCount);
-    const revDelta =
-      effectiveCycles * (320 + Math.max(1, activeOffersCount) * 140) + promotedCount * 450;
-    const wastePrevented = Math.max(1, bouncedSuppressed + repliesPaused);
+    const wastePrevented = bouncedSuppressed + repliesPaused;
+    const actionsPerformed = isDemo
+      ? Math.max(2, effectiveCycles * 3 + promotedCount)
+      : (activeOffersCount > 0 ? 1 : 0) + (wastePrevented > 0 ? 1 : 0) + promotedCount;
+    const revDelta = isDemo
+      ? effectiveCycles * (320 + Math.max(1, activeOffersCount) * 140) + promotedCount * 450
+      : 0;
+    const nextProtectedRevenue = isDemo
+      ? current.overnightProjectedRevenue + revDelta
+      : verifiedRevenueUsd;
     const nowIso = new Date().toISOString();
 
-    const reportText =
-      reason === "manual_sleep_sim"
-        ? `Simulated ${effectiveCycles}h Sleep Run: scrubbed ${wastePrevented} bounces/replies, audited ${Math.max(1, activeOffersCount)} CPA offer funnel(s), promoted ${promotedCount} A/B winner(s), and protected +$${revDelta.toLocaleString()} pipeline value.`
-        : reason === "sleep_catchup"
-          ? `Caught up ${effectiveCycles} missed cycle(s) while app was closed: swept bounces, auto-paused replies, and rebalanced funnel routing (+$${revDelta.toLocaleString()}).`
-          : `Autonomous background check: verified sender deliverability, scrubbed ${wastePrevented} signals, and tuned funnel conversion weights.`;
+    const reportText = isDemo
+      ? reason === "manual_sleep_sim"
+        ? `Simulated ${effectiveCycles}h Sleep Run: scrubbed ${wastePrevented} bounces/replies, audited ${Math.max(1, activeOffersCount)} CPA offer(s), promoted ${promotedCount} A/B winner(s), and modeled +$${revDelta.toLocaleString()} pipeline value.`
+        : `Practice catch-up: swept ${wastePrevented} bounce/reply signals across ${Math.max(1, activeOffersCount)} offer(s).`
+      : `Live audit complete: ${activeOffersCount} offer(s), ${wastePrevented} real bounce/reply signal(s) scanned, ${promotedCount} A/B winner(s) promoted ($${verifiedRevenueUsd.toLocaleString()} verified S2S).`;
 
     const next = saveAlwaysOnState({
       enabled: current.enabled,
       lastTickAt: Date.now(),
       overnightCycles: current.overnightCycles + effectiveCycles,
       overnightActionsCount: current.overnightActionsCount + actionsPerformed,
-      overnightProjectedRevenue: current.overnightProjectedRevenue + revDelta,
+      overnightProjectedRevenue: nextProtectedRevenue,
       overnightFilteredWaste: current.overnightFilteredWaste + wastePrevented,
       lastRunAt: nowIso,
       lastOvernightReport: reportText,
@@ -175,10 +210,10 @@ export async function runAutopilotCycle(
       source: reason === "live_tick" ? "api_automation" : "scheduler",
       title:
         reason === "manual_sleep_sim"
-          ? `24/7 Sleep Mode (${effectiveCycles}h Overnight Cycle)`
+          ? `24/7 Sleep Mode (${effectiveCycles}h Cycle)`
           : reason === "sleep_catchup"
-            ? `24/7 Offline Catch-Up (${effectiveCycles} cycles)`
-            : "24/7 Background Revenue Guard",
+            ? `24/7 Catch-Up (${effectiveCycles} cycles)`
+            : "24/7 Live Reasoning Check",
       method: "POST",
       endpoint: "/api/bounces/scan + /api/experiments",
       outcome: "success",
@@ -188,7 +223,7 @@ export async function runAutopilotCycle(
         cycles: effectiveCycles,
         waste_prevented: wastePrevented,
         promoted_winners: promotedCount,
-        projected_lift_usd: revDelta,
+        verified_revenue_usd: nextProtectedRevenue,
       },
     });
 

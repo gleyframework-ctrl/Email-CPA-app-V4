@@ -1,5 +1,5 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
   CheckCircle2,
@@ -16,7 +16,7 @@ import { HelpTip } from "@/components/HelpTip";
 import { SectionAudioExplainer } from "@/components/SectionAudioExplainer";
 import { WorkflowProgress } from "@/components/WorkflowProgress";
 import { useCampaign } from "@/context/CampaignContext";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, getDataMode, type DataMode } from "@/lib/api";
 import { buildPriorityListCsv, useSmartSegments } from "@/lib/smartSegments";
 
 export const Route = createFileRoute("/upload")({
@@ -74,6 +74,7 @@ function UploadPage() {
   const { state, setState } = useCampaign();
   const { priorityContacts } = useSmartSegments();
   const navigate = useNavigate();
+  const [dataMode, setDataMode] = useState<DataMode>(() => getDataMode());
   const [extracted, setExtracted] = useState<CardStatus>(idle);
   const [validated, setValidated] = useState<CardStatus>(idle);
   const [merging, setMerging] = useState(false);
@@ -83,6 +84,13 @@ function UploadPage() {
     unmatched: number | null;
     fileId: string | null;
   } | null>(null);
+
+  useEffect(() => {
+    const syncMode = () => setDataMode(getDataMode());
+    syncMode();
+    window.addEventListener("ie-data-mode-change", syncMode);
+    return () => window.removeEventListener("ie-data-mode-change", syncMode);
+  }, []);
 
   const loadSampleOfferAndLists = async () => {
     if (!state.offerId) {
@@ -246,11 +254,13 @@ function UploadPage() {
         <WorkflowProgress currentStep={2} />
         <SectionAudioExplainer sectionId="upload" />
 
-        {!state.offerId && (
+        {dataMode === "demo" && !state.offerId && (
           <div className="rounded-lg border border-[var(--color-cyan)]/40 bg-[var(--color-cyan)]/10 p-4 flex flex-wrap items-center justify-between gap-3">
             <div className="text-xs text-[var(--color-text-primary)]">
-              <span className="font-semibold text-[var(--color-cyan)]">Quick Start:</span> No offer
-              picked yet. Load a sample offer &amp; leads in 1 click, or{" "}
+              <span className="font-semibold text-[var(--color-cyan)]">
+                Practice Mode Quick Start:
+              </span>{" "}
+              No offer picked yet. Load a sample offer &amp; leads in 1 click, or{" "}
               <Link to="/offer" className="text-[var(--color-gold)] hover:underline">
                 pick your own offer first
               </Link>
@@ -270,18 +280,21 @@ function UploadPage() {
 
         <div className="rounded-lg border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] p-4 flex flex-wrap items-center justify-between gap-3">
           <p className="text-xs text-[var(--color-text-secondary)]">
-            Add your two contact files below (or try the sample list). We automatically remove bad
-            or broken emails so only real people stay.
+            {dataMode === "demo"
+              ? "Add your two contact files below (or try the sample list). We automatically remove bad or broken emails so only real people stay."
+              : "Upload your two CSV contact files below. We match validated addresses and remove invalid emails automatically."}
           </p>
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              onClick={loadSampleLists}
-              disabled={busy}
-              className="btn-gold inline-flex items-center gap-1.5 px-3 py-1.5 text-xs whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-              Use Sample Leads (1 Click)
-            </button>
+            {dataMode === "demo" && (
+              <button
+                onClick={loadSampleLists}
+                disabled={busy}
+                className="btn-gold inline-flex items-center gap-1.5 px-3 py-1.5 text-xs whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                Use Sample Leads (1 Click)
+              </button>
+            )}
             {priorityContacts.length > 0 && (
               <button
                 onClick={loadPrioritySegmentList}
@@ -367,13 +380,12 @@ function UploadPage() {
                 </div>
                 <div className="rounded border border-green-500/30 bg-[var(--color-bg-surface)]/70 p-2.5">
                   <div className="text-[10px] uppercase text-[var(--color-text-secondary)]">
-                    Est. Potential Sales
+                    Est. Potential Payout
                   </div>
                   <div className="mt-0.5 text-sm font-semibold text-[var(--color-gold)]">
                     $
                     {(
-                      Math.max(1, Math.round(mergeDone.matched * 0.045)) *
-                      (state.offerPayout || 1250)
+                      Math.round(mergeDone.matched * 0.045) * (state.offerPayout || 0)
                     ).toLocaleString()}
                   </div>
                 </div>
